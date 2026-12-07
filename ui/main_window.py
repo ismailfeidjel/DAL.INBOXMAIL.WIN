@@ -1,0 +1,1076 @@
+"""
+النافذة الرئيسية للبرنامج.
+"""
+
+import base64
+import os
+import shutil
+from datetime import date, datetime, timedelta
+
+from PyQt5.QtCore import QEvent, QSize, Qt
+from PyQt5.QtGui import QBrush, QColor, QImage, QKeySequence, QPixmap
+from PyQt5.QtWidgets import (
+    QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog,
+    QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea,
+    QShortcut, QSizePolicy, QStackedWidget, QTabBar, QTabWidget, QTableWidget,
+    QTableWidgetItem, QToolButton, QVBoxLayout, QWidget
+)
+
+from deps import FITZ_OK, PIL_OK, fitz
+import paths
+from assets import LOGO_B64
+from config import (
+    APP_NAME, CATEGORIES, IMP_COLORS, MONTHS_AR, NEED_BG, PLURAL, REPLY,
+    REPLY_COLORS
+)
+from database import db, get_setting
+from paths import full_path, open_path, unique_rel
+from repository import (
+    create_mail, current_year_counts, get_mail, query_mails, update_mail
+)
+from security import check_password, set_password
+from ui.dialogs import MailDialog
+from ui.icons import make_nav_icon
+from ui.pages import DeptsPage, SendersPage, SettingsPage, StatsPage
+from ui.scan_dialog import ScanDialog
+from ui.styles import STYLE
+from ui.widgets import ExcelFilterHeader, HeaderFilterPopup, sel_id
+
+
+class MainWindow(QMainWindow):
+    COLS = ["الرقم", "تاريخ الاستلام", "رقم المراسلة", "الجهة المرسلة",
+            "الموضوع", "تاريخ المراسلة", "الرد", "الملاحظة"]
+    SENDER_COL = 3
+    REPLY_COL = 6
+    NOTE_COL = 7
+    COLUMN_WIDTHS = [60, 110, 115, 175, 330, 110, 185, 305]
+
+    def __init__(self, last_backup=""):
+        super().__init__()
+        self.cat = None
+        self.child_sender_id = None
+        self.sender_filter_ids = set()
+        self.reply_filter_statuses = set()
+        self.current_id = None
+        self.unlock_until = None
+        self._building = False
+        self._building_child = False
+        self._deleted_stack = []
+        self._pending_note = None      # (mail_id, text) يحفظ عند الانتقال لصف آخر
+        self._year_filter_ready = False
+        self._user_resized_columns = False
+        self._fitting_columns = False
+        self._side_panel_open = True
+        self.setWindowTitle(f"البريد الوارد — {APP_NAME}")
+        self.setMinimumSize(1050, 650)
+        screen = QApplication.primaryScreen()
+        if screen:
+            available = screen.availableGeometry()
+            width = min(1560, int(available.width() * 0.94))
+            height = min(950, int(available.height() * 0.92))
+            self.resize(width, height)
+            self.move(available.x() + (available.width() - width) // 2,
+                      available.y() + (available.height() - height) // 2)
+        else:
+            self.resize(1380, 780)
+        self.setStyleSheet(STYLE)
+        self._build_ui()
+        self.senders_page.changed.connect(self._after_lookup_change)
+        self.depts_page.changed.connect(self._after_lookup_change)
+        self.status = self.statusBar()
+        self._set_backup_msg(last_backup)
+        self._reload_filters()
+        self._rebuild_tabs()
+        self._load_table()
+
+    # ── بناء الواجهة ─────────────────────────────────────────────────────────
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        bar = QFrame()
+        bar.setObjectName("bar")
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(20, 12, 20, 12)
+        col = QVBoxLayout()
+        t = QLabel("البريد الوارد")
+        t.setObjectName("title")
+        s = QLabel("أرشفة ومسح المراسلات")
+        s.setObjectName("sub")
+        col.addWidget(t)
+        col.addWidget(s)
+        self.lbl_logo = QLabel()
+        logo_pix = QPixmap()
+        logo_pix.loadFromData(base64.b64decode(LOGO_B64))
+        self.lbl_logo.setPixmap(logo_pix.scaledToHeight(
+            52, Qt.SmoothTransformation))
+        self.lbl_logo.setToolTip("بوسعادة")
+        h.addWidget(self.lbl_logo)
+        h.addLayout(col, 1)
+        self.b_side_panel = QPushButton()
+        self.b_side_panel.setIcon(make_nav_icon("panel"))
+        self.b_side_panel.setIconSize(QSize(22, 22))
+        self.b_side_panel.setObjectName("iconBtn")
+        self.b_side_panel.setFixedSize(32, 32)
+        self.b_side_panel.setCheckable(True)
+        self.b_side_panel.setChecked(True)
+        self.b_side_panel.setToolTip("إغلاق اللوحة الجانبية")
+        self.b_side_panel.clicked.connect(
+            lambda checked: self._set_side_panel_open(checked))
+        h.addWidget(self.b_side_panel)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("بحث برقم الوارد أو الموضوع أو الجهة")
+        self.search.setFixedWidth(300)
+        self.search.textChanged.connect(self._load_table)
+        h.addWidget(self.search)
+        b_manual = QPushButton("إضافة يدوية (تجريبي)")
+        b_manual.setIcon(make_nav_icon("add"))
+        b_manual.setIconSize(QSize(20, 20))
+        b_manual.clicked.connect(self._add_manual)
+        h.addWidget(b_manual)
+        b_scan = QPushButton("مسح جديد")
+        b_scan.setIcon(make_nav_icon("scan"))
+        b_scan.setIconSize(QSize(20, 20))
+        b_scan.setObjectName("primary")
+        b_scan.clicked.connect(self._scan_placeholder)
+        h.addWidget(b_scan)
+        root.addWidget(bar)
+
+        # جسم البرنامج: المحتوى الرئيسي واللوحة الجانبية الممتدة حتى الحافة
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        root.addLayout(body, 1)
+        main_col_widget = QWidget()
+        main_col = QVBoxLayout(main_col_widget)
+        main_col.setContentsMargins(0, 0, 0, 0)
+        main_col.setSpacing(0)
+        body.addWidget(main_col_widget, 1)
+        self._body_layout = body
+
+        # تنقل رئيسي: تصنيفات بأيقونة رسالة، وصفحات بأيقونة وتحتها نص
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+        self.nav_buttons = {}
+        tb = QFrame()
+        tb.setObjectName("bar")
+        tl = QHBoxLayout(tb)
+        tl.setContentsMargins(8, 4, 8, 4)
+        tl.setSpacing(2)
+
+        def nav_button(data, text, icon_kind, page=False, color=None):
+            b = QToolButton()
+            b.setObjectName("navPage" if page else "navCategory")
+            b.setText(text)
+            b.setToolTip(text)
+            b.setIcon(make_nav_icon(icon_kind, color))
+            b.setIconSize(QSize(21, 21) if page else QSize(14, 14))
+            b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon if page
+                                 else Qt.ToolButtonTextBesideIcon)
+            # لا تسمح للشريط بضغط أسماء التصنيفات وحذف آخرها بـ(...)
+            b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            if page:
+                b.setFixedWidth(68)
+            b.setCheckable(True)
+            b.clicked.connect(lambda _checked=False, d=data: self._on_nav(d))
+            self.nav_group.addButton(b)
+            self.nav_buttons[data] = b
+            tl.addWidget(b)
+            return b
+
+        nav_button("cat:", "الكل", "mail")
+        cat_colors = ["#534AB7", "#0891B2", "#15803D", "#2563EB",
+                      "#D97706", "#0F766E", "#64748B"]
+        for cat, color in zip(CATEGORIES, cat_colors):
+            nav_button(f"cat:{cat}", cat, "mail", color=color)
+        tl.addStretch()
+        nav_button("page:1", "إدارة الجهات", "senders", page=True)
+        nav_button("page:2", "إدارة المصالح", "depts", page=True)
+        nav_button("page:3", "الإحصائيات", "stats", page=True)
+        nav_button("page:4", "الإعدادات", "settings", page=True)
+        self._nav_current = "cat:"
+        main_col.addWidget(tb)
+
+        # تبويبات فرعية: جهات الصنف المحدد
+        self.child_tabbar = QTabBar()
+        self.child_tabbar.setObjectName("childTabs")
+        self.child_tabbar.setExpanding(False)
+        self.child_tabbar.setDrawBase(False)
+        self.child_tabbar.setUsesScrollButtons(True)
+        self.child_tabbar.currentChanged.connect(self._on_child_tab)
+        self.child_bar = QFrame()
+        self.child_bar.setObjectName("childbar")
+        cl = QHBoxLayout(self.child_bar)
+        cl.setContentsMargins(16, 2, 16, 2)
+        cl.addWidget(self.child_tabbar)
+        cl.addStretch()
+        self.child_bar.hide()
+        main_col.addWidget(self.child_bar)
+
+        self.stack = QStackedWidget()
+        main_col.addWidget(self.stack, 1)
+
+        # الصفحة 0: المراسلات
+        page = QWidget()
+        pl = QVBoxLayout(page)
+        pl.setContentsMargins(0, 12, 20, 12)
+        pl.setSpacing(8)
+        fl = QHBoxLayout()
+        fl.setContentsMargins(12, 0, 0, 0)
+        self.cmb_year, self.cmb_month = QComboBox(), QComboBox()
+        self.cmb_year.setFixedWidth(105)
+        self.cmb_month.setFixedWidth(115)
+        for lbl, w in [("السنة", self.cmb_year), ("الشهر", self.cmb_month)]:
+            fl.addWidget(QLabel(lbl + ":"))
+            fl.addWidget(w)
+        fl.addStretch()
+        self.lbl_info = QLabel()
+        self.lbl_info.setObjectName("sub")
+        fl.addWidget(self.lbl_info)
+        pl.addLayout(fl)
+        self.cmb_month.addItem("الكل", None)
+        for i, m in enumerate(MONTHS_AR):
+            self.cmb_month.addItem(m, i + 1)
+        for w in (self.cmb_year, self.cmb_month):
+            w.currentIndexChanged.connect(self._load_table)
+
+        self.table = QTableWidget()
+        self.table.setLayoutDirection(Qt.RightToLeft)
+        self.table.setColumnCount(len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        # تحرير الملاحظة مباشرة من الجدول
+        self.table.setEditTriggers(QAbstractItemView.DoubleClicked
+                                   | QAbstractItemView.EditKeyPressed
+                                   | QAbstractItemView.SelectedClicked)
+        self.table.setWordWrap(True)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.table.setSortingEnabled(False)   # ترتيب يدوي للتواريخ فقط
+        self.table.viewport().installEventFilter(self)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setMinimumSectionSize(36)
+        self.table.verticalHeader().setMaximumSectionSize(150)
+        self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        hh = ExcelFilterHeader(self.table)
+        hh.filter_columns = {self.SENDER_COL, self.REPLY_COL}
+        hh.sortable_columns = {1, 5}
+        hh.filter_clicked.connect(self._open_header_filter)
+        hh.clear_sort_requested.connect(self._clear_sort)
+        hh.clear_filter_requested.connect(self._clear_column_filter)
+        hh.sectionClicked.connect(self._header_section_clicked)
+        hh.sectionResized.connect(self._column_resized)
+        self.table.setHorizontalHeader(hh)
+        hh.setSectionResizeMode(QHeaderView.Interactive)  # المستخدم يعدل العرض
+        hh.setSortIndicatorShown(True)
+        hh.setSortIndicator(-1, Qt.DescendingOrder)
+        for c, w in enumerate(self.COLUMN_WIDTHS):
+            self.table.setColumnWidth(c, w)
+        self._fit_grid_columns()
+        self.table.itemSelectionChanged.connect(self._on_select)
+        self.table.itemChanged.connect(self._note_item_changed)
+        self.table.currentCellChanged.connect(self._current_cell_changed)
+        self.table.doubleClicked.connect(
+            lambda index: None if index.column() == self.NOTE_COL else self._open_pdf())
+        QShortcut(QKeySequence.Delete, self.table, activated=self._delete_current,
+                  context=Qt.WidgetShortcut)
+        pl.addWidget(self.table, 1)
+        self.stack.addWidget(page)
+
+        # لوحة جانبية ممتدة من الشريط العلوي حتى حافة البرنامج السفلية واليسرى
+        panel = QFrame()
+        panel.setObjectName("sidePanel")
+        panel.setLayoutDirection(Qt.RightToLeft)
+        panel.setFixedWidth(340)
+        self.side_panel = panel
+        dl = QVBoxLayout(panel)
+        dl.setContentsMargins(12, 12, 12, 12)
+        dl.setSpacing(8)
+
+        # شارتا الاستعجال وحالة الرد والأيقونات في صف واحد
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
+        self.d_importance = QLabel("—")
+        self.d_importance.setAlignment(Qt.AlignCenter)
+        self.d_importance.setWordWrap(True)
+        self.d_importance.setFixedHeight(28)
+        self.d_importance.setMinimumWidth(68)
+        self.d_importance.setMaximumWidth(78)
+        self.d_importance.setToolTip("درجة الاستعجال")
+        title_row.addWidget(self.d_importance)
+        self.d_reply_status = QLabel("—")
+        self.d_reply_status.setAlignment(Qt.AlignCenter)
+        self.d_reply_status.setWordWrap(True)
+        self.d_reply_status.setFixedHeight(28)
+        self.d_reply_status.setMinimumWidth(82)
+        self.d_reply_status.setMaximumWidth(104)
+        self.d_reply_status.setToolTip("حالة الرد")
+        title_row.addWidget(self.d_reply_status)
+        title_row.addStretch()
+        self.b_open = QPushButton()
+        self.b_open.setIcon(make_nav_icon("open"))
+        self.b_open.setIconSize(QSize(20, 20))
+        self.b_open.setObjectName("iconBtn")
+        self.b_open.setToolTip("فتح PDF")
+        self.b_open.clicked.connect(self._open_pdf)
+        self.b_edit = QPushButton()
+        self.b_edit.setIcon(make_nav_icon("edit"))
+        self.b_edit.setIconSize(QSize(20, 20))
+        self.b_edit.setObjectName("iconBtn")
+        self.b_edit.setToolTip("تعديل")
+        self.b_edit.clicked.connect(self._edit_current)
+        self.b_del = QPushButton()
+        self.b_del.setIcon(make_nav_icon("delete"))
+        self.b_del.setIconSize(QSize(20, 20))
+        self.b_del.setObjectName("iconDanger")
+        self.b_del.setToolTip("حذف")
+        self.b_del.clicked.connect(self._delete_current)
+        for b in (self.b_open, self.b_edit, self.b_del):
+            b.setFixedSize(28, 28)
+            title_row.addWidget(b)
+        b_close_panel = QPushButton()
+        b_close_panel.setIcon(make_nav_icon("close"))
+        b_close_panel.setIconSize(QSize(20, 20))
+        b_close_panel.setObjectName("iconBtn")
+        b_close_panel.setFixedSize(28, 28)
+        b_close_panel.setToolTip("إغلاق اللوحة الجانبية")
+        b_close_panel.clicked.connect(lambda: self._set_side_panel_open(False))
+        title_row.addWidget(b_close_panel)
+        dl.addLayout(title_row)
+
+        self.side_tabs = QTabWidget()
+        self.side_tabs.setObjectName("sideTabs")
+        self.side_tabs.setLayoutDirection(Qt.RightToLeft)
+
+        # تبويب المعلومات المفصلة
+        details_scroll = QScrollArea()
+        details_scroll.setWidgetResizable(True)
+        details_widget = QWidget()
+        details_widget.setLayoutDirection(Qt.RightToLeft)
+        form = QFormLayout(details_widget)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignTop)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        form.setContentsMargins(10, 8, 10, 8)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(5)
+        self.dv = {}
+        detail_fields = [("sender", "الجهة المرسلة"), ("dept", "المصلحة المعنية"),
+                         ("received", "تاريخ الاستلام"), ("subject", "الموضوع"),
+                         ("refno", "رقم المراسلة"), ("refdate", "تاريخ المراسلة"),
+                         ("reply", "حالة الرد"),
+                         ("due", "آخر أجل للرد"), ("rinfo", "بيانات الرد"),
+                         ("notes", "الملاحظة"),
+                         ("scan", "تاريخ المسح"), ("path", "مسار الملف")]
+        for index, (key, lbl) in enumerate(detail_fields):
+            if index:
+                sep = QFrame()
+                sep.setFrameShape(QFrame.HLine)
+                sep.setFrameShadow(QFrame.Plain)
+                sep.setFixedHeight(1)
+                sep.setStyleSheet("color:#ECEAE3;background:#ECEAE3;border:none;")
+                form.addRow(sep)
+            v = QLabel("—")
+            v.setWordWrap(True)
+            v.setLayoutDirection(Qt.RightToLeft)
+            v.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+            v.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            if key == "path":
+                v.setLayoutDirection(Qt.LeftToRight)
+                v.setTextFormat(Qt.RichText)
+                v.setStyleSheet("font-size:11px;color:#534AB7;")
+                v.setAlignment(Qt.AlignAbsolute | Qt.AlignLeft | Qt.AlignTop)
+            k = QLabel(lbl)
+            k.setObjectName("key")
+            k.setWordWrap(True)
+            k.setLayoutDirection(Qt.RightToLeft)
+            k.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+            form.addRow(k, v)
+            self.dv[key] = v
+        details_scroll.setWidget(details_widget)
+        self.side_tabs.addTab(details_scroll, "التفاصيل")
+
+        # تبويب المعاينة: عدد الصفحات كنص فقط أسفل الصورة
+        preview_widget = QWidget()
+        pv = QVBoxLayout(preview_widget)
+        pv.setContentsMargins(8, 8, 8, 8)
+        self.d_preview = QLabel("معاينة الصفحة الأولى")
+        self.d_preview.setObjectName("preview")
+        self.d_preview.setAlignment(Qt.AlignCenter)
+        self.d_preview.setMinimumHeight(340)
+        pv.addWidget(self.d_preview, 1)
+        self.lbl_pages_text = QLabel("عدد الصفحات: —")
+        self.lbl_pages_text.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        pv.addWidget(self.lbl_pages_text)
+        self.side_tabs.addTab(preview_widget, "المعاينة")
+
+        dl.addWidget(self.side_tabs, 1)
+        self._body_layout.addWidget(panel)
+
+        self.senders_page, self.depts_page, self.stats_page = SendersPage(), DeptsPage(), StatsPage()
+        self.settings_page = SettingsPage()
+        self.settings_page.password_requested.connect(self._change_password)
+        for p in (self.senders_page, self.depts_page, self.stats_page, self.settings_page):
+            w = QWidget()
+            wl = QVBoxLayout(w)
+            wl.setContentsMargins(20, 12, 20, 12)
+            wl.addWidget(p)
+            self.stack.addWidget(w)
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self.search.setFocus)
+        QShortcut(QKeySequence("F5"), self, activated=self._scan_placeholder)
+        QShortcut(QKeySequence("Ctrl+Z"), self.table, activated=self._undo_delete,
+                  context=Qt.WidgetShortcut)
+        self._set_detail(None)
+
+    def _set_side_panel_open(self, open_panel):
+        self._side_panel_open = bool(open_panel)
+        if hasattr(self, "b_side_panel"):
+            self.b_side_panel.setChecked(self._side_panel_open)
+            self.b_side_panel.setToolTip(
+                "إغلاق اللوحة الجانبية" if self._side_panel_open
+                else "فتح اللوحة الجانبية")
+        if hasattr(self, "side_panel"):
+            on_mail_page = not str(getattr(self, "_nav_current", "cat:")).startswith("page:")
+            self.side_panel.setVisible(self._side_panel_open and on_mail_page)
+
+    # ── التبويبات والمرشحات ──────────────────────────────────────────────────
+    def _rebuild_tabs(self):
+        cur = getattr(self, "_nav_current", "cat:")
+        total, by_cat, _by_sender = current_year_counts()
+        # العدادات: مراسلات السنة الحالية
+        self.nav_buttons["cat:"].setText(f"الكل ({total})")
+        for cat in CATEGORIES:
+            self.nav_buttons[f"cat:{cat}"].setText(f"{cat} ({by_cat.get(cat, 0)})")
+        if cur not in self.nav_buttons:
+            cur = "cat:"
+            self._nav_current = cur
+            self.cat = None
+            self.stack.setCurrentIndex(0)
+        self.nav_buttons[cur].setChecked(True)
+        self.cat = None if cur == "cat:" or not str(cur).startswith("cat:") else str(cur)[4:]
+        if str(cur).startswith("page:"):
+            self.child_bar.hide()
+            self._set_side_panel_open(self._side_panel_open)
+        else:
+            self._set_side_panel_open(self._side_panel_open)
+            self._rebuild_child_tabs()
+
+    def _rebuild_child_tabs(self):
+        """تبويبات فرعية لجهات الصنف الحالي، بعدّادات السنة الحالية."""
+        self._building_child = True
+        while self.child_tabbar.count():
+            self.child_tabbar.removeTab(0)
+        if not self.cat:
+            self.child_sender_id = None
+            self.child_bar.hide()
+            self._building_child = False
+            return
+        _total, by_cat, by_sender = current_year_counts()
+        with db() as c:
+            senders = c.execute(
+                "SELECT id,name,active FROM senders WHERE category=? "
+                "ORDER BY active DESC, name", (self.cat,)).fetchall()
+        i = self.child_tabbar.addTab(f"كل {PLURAL[self.cat]} ({by_cat.get(self.cat, 0)})")
+        self.child_tabbar.setTabData(i, None)
+        for s in senders:
+            i = self.child_tabbar.addTab(f"{s['name']} ({by_sender.get(s['id'], 0)})")
+            self.child_tabbar.setTabData(i, s["id"])
+        # مزامنة التبويب الفرعي مع تصفية الجهة على رأس العمود
+        if len(self.sender_filter_ids) == 1:
+            selected = next(iter(self.sender_filter_ids))
+            found = [i for i in range(self.child_tabbar.count())
+                     if self.child_tabbar.tabData(i) == selected]
+            self.child_tabbar.setCurrentIndex(found[0] if found else 0)
+            self.child_sender_id = selected if found else None
+            if not found:
+                self.sender_filter_ids = set()
+        elif not self.sender_filter_ids:
+            self.child_tabbar.setCurrentIndex(0)
+            self.child_sender_id = None
+        else:
+            self.child_tabbar.setCurrentIndex(-1)
+            self.child_sender_id = None
+        self.child_bar.show()
+        self._building_child = False
+
+    def _on_nav(self, d):
+        self._nav_current = d
+        if d.startswith("cat:"):
+            new_cat = d[4:] or None
+            if new_cat != self.cat:
+                self.sender_filter_ids = set()
+                self.child_sender_id = None
+            self.cat = new_cat
+            self.stack.setCurrentIndex(0)
+            self._set_side_panel_open(self._side_panel_open)
+            self._rebuild_child_tabs()
+            self._update_header_filter_state()
+            self._load_table()
+        else:
+            self.child_bar.hide()
+            self._set_side_panel_open(self._side_panel_open)
+            idx = int(d[5:])
+            self.stack.setCurrentIndex(idx)
+            {1: self.senders_page, 2: self.depts_page, 3: self.stats_page,
+             4: self.settings_page}[idx].refresh()
+
+    def _on_child_tab(self, i):
+        if i < 0 or self._building_child:
+            return
+        self.child_sender_id = self.child_tabbar.tabData(i)
+        self.sender_filter_ids = ({self.child_sender_id}
+                                  if self.child_sender_id else set())
+        self._update_header_filter_state()
+        self._load_table()
+
+    def _reload_filters(self):
+        with db() as c:
+            years = [r["year"] for r in c.execute("SELECT DISTINCT year FROM mail ORDER BY year DESC")]
+            sender_ids = {r["id"] for r in c.execute("SELECT id FROM senders")}
+        self.sender_filter_ids &= sender_ids
+        self.reply_filter_statuses &= set(REPLY)
+        current_year = date.today().year
+        if current_year not in years:
+            years = sorted([*years, current_year], reverse=True)
+        self.cmb_year.blockSignals(True)
+        cy = self.cmb_year.currentData()
+        self.cmb_year.clear()
+        self.cmb_year.addItem("الكل", None)
+        for y in years:
+            self.cmb_year.addItem(str(y), y)
+        if not self._year_filter_ready:
+            cy = current_year          # السنة الحالية تلقائيًا عند بدء البرنامج
+            self._year_filter_ready = True
+        self.cmb_year.setCurrentIndex(max(0, self.cmb_year.findData(cy)))
+        self.cmb_year.blockSignals(False)
+
+    def _after_lookup_change(self):
+        self._reload_filters()
+        self._rebuild_tabs()
+        self._load_table()
+
+    def _set_backup_msg(self, last):
+        message = (f"آخر نسخة احتياطية: {last.replace('T', ' ') if last else 'لا توجد'}"
+                   f"   |   المجلد: {paths.ROOT}")
+        if paths.BACKUP_WARNING:
+            message += f"   |   {paths.BACKUP_WARNING}"
+        self.status.showMessage(message)
+
+    def _update_header_filter_state(self):
+        header = self.table.horizontalHeader()
+        active = set()
+        if self.sender_filter_ids:
+            active.add(self.SENDER_COL)
+        if self.reply_filter_statuses:
+            active.add(self.REPLY_COL)
+        header.active_filters = active
+        header.viewport().update()
+
+    def _clear_sort(self):
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.DescendingOrder)
+        self._load_table()
+
+    def _clear_column_filter(self, column):
+        if column == self.SENDER_COL:
+            self.sender_filter_ids = set()
+            self.child_sender_id = None
+            self._rebuild_child_tabs()
+        elif column == self.REPLY_COL:
+            self.reply_filter_statuses = set()
+        else:
+            return
+        self._update_header_filter_state()
+        self._load_table()
+
+    def _header_section_clicked(self, logical_index):
+        # الترتيب للتواريخ فقط: تاريخ الاستلام وتاريخ المراسلة
+        if logical_index not in (1, 5):
+            return
+        header = self.table.horizontalHeader()
+        if header.sortIndicatorSection() == logical_index:
+            order = (Qt.AscendingOrder
+                     if header.sortIndicatorOrder() == Qt.DescendingOrder
+                     else Qt.DescendingOrder)
+        else:
+            order = Qt.DescendingOrder
+        header.setSortIndicator(logical_index, order)
+        self._load_table()
+
+    def _open_header_filter(self, column):
+        header = self.table.horizontalHeader()
+        if column == self.SENDER_COL:
+            _total, _by_cat, by_sender = current_year_counts()
+            with db() as c:
+                if self.cat:
+                    rows = c.execute(
+                        "SELECT id,name FROM senders WHERE category=? ORDER BY name",
+                        (self.cat,)).fetchall()
+                else:
+                    rows = c.execute(
+                        "SELECT id,name FROM senders ORDER BY category,name").fetchall()
+            options = [(r["id"], f"{r['name']} ({by_sender.get(r['id'], 0)})")
+                       for r in rows]
+            selected = self.sender_filter_ids or {value for value, _ in options}
+            title = "تصفية الجهة المرسلة"
+        elif column == self.REPLY_COL:
+            options = [(key, label) for key, label in REPLY.items()]
+            selected = self.reply_filter_statuses or {value for value, _ in options}
+            title = "تصفية الرد"
+        else:
+            return
+        if not options:
+            QMessageBox.information(self, title, "لا توجد قيم للتصفية.")
+            return
+        popup = HeaderFilterPopup(self, title, options, selected)
+        rect = header._button_rect(column)
+        pos = header.mapToGlobal(rect.bottomLeft())
+        popup.move(pos)
+        if popup.exec_() != QDialog.Accepted:
+            return
+        values = popup.selected_values()
+        if len(values) == len(options):
+            values = set()       # تحديد الكل = بلا تصفية، مثل Excel
+        if column == self.SENDER_COL:
+            self.sender_filter_ids = values
+            self._rebuild_child_tabs()
+        else:
+            self.reply_filter_statuses = values
+        self._update_header_filter_state()
+        self._load_table()
+
+    # ── الجدول ───────────────────────────────────────────────────────────────
+    def eventFilter(self, watched, event):
+        if hasattr(self, "table") and watched is self.table.viewport() \
+                and event.type() == QEvent.Resize:
+            self._fit_grid_columns()
+        return super().eventFilter(watched, event)
+
+    def _column_resized(self, *_):
+        if not self._fitting_columns:
+            self._user_resized_columns = True
+            self.table.resizeRowsToContents()
+
+    def _fit_grid_columns(self):
+        """توزيع عرض الأعمدة داخل العرض المتاح مع wrap، حتى يعدلها المستخدم."""
+        if not hasattr(self, "table"):
+            return
+        if self._user_resized_columns:
+            self.table.resizeRowsToContents()
+            return
+        available = self.table.viewport().width()
+        if available <= 0:
+            return
+        total_weight = sum(self.COLUMN_WIDTHS)
+        widths = [max(42, available * w // total_weight) for w in self.COLUMN_WIDTHS]
+        # تصحيح التقريب في عمود الموضوع حتى يساوي المجموع العرض المتاح
+        widths[4] += available - sum(widths)
+        if widths[4] < 80:
+            widths[4] = 80
+        self._fitting_columns = True
+        try:
+            for c, w in enumerate(widths):
+                if self.table.columnWidth(c) != w:
+                    self.table.setColumnWidth(c, w)
+        finally:
+            self._fitting_columns = False
+        self.table.resizeRowsToContents()
+
+    def _load_table(self, *_):
+        self._save_pending_note()
+        rows = query_mails(
+            cat=self.cat, year=self.cmb_year.currentData(),
+            month=self.cmb_month.currentData(),
+            text=self.search.text().strip(),
+            reply_statuses=self.reply_filter_statuses,
+            sender_ids=self.sender_filter_ids)
+        t = self.table
+        hh = t.horizontalHeader()
+        sec, order = hh.sortIndicatorSection(), hh.sortIndicatorOrder()
+        if sec in (1, 5):
+            key = "received_date" if sec == 1 else "ref_date"
+            rows = sorted(rows, key=lambda m: m[key] or "",
+                          reverse=(order == Qt.DescendingOrder))
+        t.setSortingEnabled(False)
+        t.blockSignals(True)
+        t.setRowCount(len(rows))
+        n_need = 0
+        for r, m in enumerate(rows):
+            need = m["reply_status"] == "need"
+            n_need += need
+            missing = not os.path.exists(full_path(m["rel_path"]))
+
+            def cell(text, center=False, number=False, colors=None, tooltip=""):
+                it = QTableWidgetItem()
+                if number:
+                    it.setData(Qt.DisplayRole, int(text))
+                else:
+                    it.setText(str(text))
+                # كل كتابة الجدول من اليمين لليسار دائمًا
+                # AlignLeft = جهة البداية = اليمين في RTL
+                it.setTextAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+                if tooltip:
+                    it.setToolTip(tooltip)
+                if colors:
+                    it.setBackground(QBrush(QColor(colors[0])))
+                    it.setForeground(QBrush(QColor(colors[1])))
+                elif need:
+                    it.setBackground(QBrush(QColor(NEED_BG)))
+                return it
+
+            rtxt = "" if m["reply_status"] == "none" else REPLY[m["reply_status"]]
+            if m["reply_status"] == "need" and m["due_date"]:
+                rtxt += f" (\u200e{m['due_date']}\u200e)"
+            if m["reply_status"] == "done" and m["reply_no"]:
+                rtxt += f" {m['reply_no']}"
+            missing_tip = "ملف مفقود" if missing else ""
+            cells = [
+                cell(m["seq"], True, True, tooltip=missing_tip),
+                cell(m["received_date"], True),
+                cell(m["ref_no"] or "—", True),
+                cell(m["sender"], tooltip=m["sender"]),
+                cell(m["subject"], tooltip=m["subject"]),
+                cell(m["ref_date"] or "—", True),
+                cell(rtxt, True,
+                     colors=None if m["reply_status"] == "none"
+                     else REPLY_COLORS[m["reply_status"]]),
+                cell(m["notes"] or "", tooltip=m["notes"] or ""),
+            ]
+            for c, it in enumerate(cells):
+                if c == self.NOTE_COL:
+                    it.setFlags(it.flags() | Qt.ItemIsEditable)
+                    it.setToolTip("انقر مرتين لتحرير الملاحظة")
+                else:
+                    it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+                t.setItem(r, c, it)
+            t.item(r, 0).setData(Qt.UserRole, m["id"])
+        t.blockSignals(False)
+        hh.setSortIndicator(sec, order)
+        self._fit_grid_columns()      # wrap داخل العرض المتاح وطول الصف حسب المحتوى
+        self.lbl_info.setText(f"{len(rows)} مراسلة، منها {n_need} تتطلب رد")
+        self.current_id = None
+        for r in range(t.rowCount()):
+            if t.item(r, 0).data(Qt.UserRole) == getattr(self, "_keep_id", None):
+                t.setCurrentCell(r, 0)
+                self._on_select()           # قد لا تنطلق الإشارة إن لم يتغير موضع الخلية
+                break
+        else:
+            self._set_detail(None)
+
+    def _note_item_changed(self, item):
+        if item.column() != self.NOTE_COL:
+            return
+        id_item = self.table.item(item.row(), 0)
+        if not id_item:
+            return
+        # لا يحفظ فورًا؛ ينتظر الانتقال إلى صف آخر
+        self._pending_note = (id_item.data(Qt.UserRole), item.text().strip())
+        self.table.resizeRowToContents(item.row())
+
+    def _current_cell_changed(self, row, _col, previous_row, _previous_col):
+        if previous_row >= 0 and row != previous_row:
+            self._save_pending_note()
+
+    def _save_pending_note(self):
+        if not getattr(self, "_pending_note", None):
+            return
+        mail_id, text = self._pending_note
+        self._pending_note = None
+        with db() as c:
+            c.execute("UPDATE mail SET notes=? WHERE id=?", (text, mail_id))
+        if getattr(self, "current_id", None) == mail_id and hasattr(self, "dv"):
+            self.dv["notes"].setText(text or "—")
+        if hasattr(self, "status"):
+            self.status.showMessage("تم حفظ الملاحظة", 2500)
+
+    def _on_select(self):
+        mid = sel_id(self.table)
+        self.current_id = mid
+        self._keep_id = mid
+        self._set_detail(get_mail(mid) if mid else None)
+
+    def _update_preview(self, m):
+        self.d_preview.setPixmap(QPixmap())
+        if not m:
+            self.d_preview.setText("معاينة الصفحة الأولى")
+            return
+        if m["importance"] == "سري":
+            self.d_preview.setText("معاينة مخفية\nمراسلة سرية")
+            return
+        path = full_path(m["rel_path"])
+        if not os.path.exists(path):
+            self.d_preview.setText("ملف مفقود")
+            return
+        if not FITZ_OK:
+            self.d_preview.setText("ثبّت PyMuPDF لعرض المعاينة")
+            return
+        try:
+            doc = fitz.open(path)
+            try:
+                page = doc.load_page(0)
+                zoom = 300 / max(1, page.rect.width)
+                pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+                image = QImage.fromData(pix.tobytes("png"))
+            finally:
+                doc.close()
+            self.d_preview.setText("")
+            self.d_preview.setPixmap(QPixmap.fromImage(image).scaled(
+                310, 430, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        except Exception:
+            self.d_preview.setText("تعذّر عرض المعاينة")
+
+    def _set_detail(self, m):
+        has = m is not None
+        for b in (self.b_open, self.b_edit, self.b_del):
+            b.setEnabled(has)
+        self._update_preview(m)
+        if not has:
+            for v in self.dv.values():
+                v.setText("—")
+            for badge in (self.d_importance, self.d_reply_status):
+                badge.setText("—")
+                badge.setStyleSheet(
+                    "background:#F1EFE8;color:#5F5E5A;border-radius:6px;"
+                    "font-weight:bold;font-size:12px;")
+            self.lbl_pages_text.setText("عدد الصفحات: —")
+            return
+        rinfo = " / ".join(x for x in (m["reply_no"], m["reply_date"]) if x) or "—"
+        path_parts = m["rel_path"].replace("/", "\\").split("\\")
+        escaped = [part.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                   .replace("-", "-<wbr>") for part in path_parts]
+        path_text = '<div dir="ltr" align="left">' + "\\<wbr>".join(escaped) + "</div>"
+        vals = dict(
+            sender=f"{m['sender']} ({m['cat']})", dept=m["dept"] or "—",
+            received=m["received_date"], subject=m["subject"],
+            refno=m["ref_no"] or "—", refdate=m["ref_date"] or "—",
+            reply=REPLY[m["reply_status"]],
+            due=m["due_date"] or "—", rinfo=rinfo,
+            notes=m["notes"] or "—", scan=m["scan_date"], path=path_text)
+        for k, v in vals.items():
+            self.dv[k].setText(v)
+        bg, fg = IMP_COLORS[m["importance"]]
+        self.d_importance.setText(m["importance"])
+        self.d_importance.setStyleSheet(
+            f"background:{bg};color:{fg};border-radius:6px;font-weight:bold;"
+            "font-size:12px;padding:0 6px;")
+        rbg, rfg = REPLY_COLORS[m["reply_status"]]
+        self.d_reply_status.setText(REPLY[m["reply_status"]])
+        self.d_reply_status.setStyleSheet(
+            f"background:{rbg};color:{rfg};border-radius:6px;font-weight:bold;"
+            "font-size:12px;padding:0 6px;")
+        self.lbl_pages_text.setText(f"عدد الصفحات: {m['pages']}")
+
+    # ── الإجراءات ────────────────────────────────────────────────────────────
+    def _scan_placeholder(self):
+        """يفتح نافذة المسح."""
+        if not PIL_OK:
+            QMessageBox.warning(self, "Pillow غير مثبت", "شغّل في الطرفية:\npip install Pillow")
+            return
+        d = ScanDialog(self)
+        d.mail_saved.connect(lambda mid: self._refresh_all(mid or self.current_id))
+        d.exec_()
+        self._refresh_all(self.current_id)
+
+    def _refresh_all(self, keep=None):
+        self._keep_id = keep
+        self._reload_filters()
+        self._rebuild_tabs()
+        self._load_table()
+
+    def _add_manual(self):
+        d = MailDialog(self)
+        if d.exec_() != QDialog.Accepted:
+            return
+        v = d.values()
+        try:
+            mid = create_mail(v, v["pages"])
+        except Exception as e:
+            QMessageBox.critical(self, "خطأ", f"تعذّر الحفظ:\n{e}")
+            return
+        self._refresh_all(mid)
+
+    def _edit_current(self):
+        if not self.current_id:
+            return
+        d = MailDialog(self, get_mail(self.current_id))
+        if d.exec_() != QDialog.Accepted:
+            return
+        try:
+            update_mail(self.current_id, d.values())
+        except PermissionError:
+            QMessageBox.warning(self, "الملف مفتوح",
+                                "تعذّر نقل أو إعادة تسمية الملف لأنه مفتوح في برنامج آخر.\n"
+                                "أغلقه ثم أعد المحاولة. لم يتغير شيء.")
+            return
+        except Exception as e:
+            QMessageBox.critical(self, "خطأ", f"تعذّر التعديل:\n{e}")
+            return
+        self._refresh_all(self.current_id)
+
+    def _delete_current(self):
+        if self.table.state() == QAbstractItemView.EditingState:
+            return
+        if not self.current_id:
+            return
+        m = get_mail(self.current_id)
+        if QMessageBox.question(
+                self, "تأكيد الحذف",
+                f"حذف المراسلة {m['seq']}/{m['year']}؟\n"
+                "سيُنقل ملف PDF إلى مجلد «المحذوفات»، ويمكن التراجع بـ Ctrl+Z من الجدول.\n"
+                "لن يُعاد استخدام رقمها.", QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) != QMessageBox.Yes:
+            return
+        path = full_path(m["rel_path"])
+        trash_path = ""
+        if os.path.exists(path):
+            trash_dir = os.path.join(paths.ROOT, "المحذوفات")
+            os.makedirs(trash_dir, exist_ok=True)
+            trash_path = os.path.join(
+                trash_dir, f"{m['seq']}-{m['year']}-{os.path.basename(path)}")
+            base, ext = os.path.splitext(trash_path)
+            n = 2
+            while os.path.exists(trash_path):
+                trash_path = f"{base}_{n}{ext}"
+                n += 1
+            try:
+                shutil.move(path, trash_path)
+            except OSError as e:
+                QMessageBox.warning(self, "تعذّر حذف الملف", str(e))
+                return
+        record = {key: m[key] for key in m.keys()
+                  if key not in ("sender", "cat", "dept")}
+        try:
+            with db() as c:
+                c.execute("DELETE FROM mail WHERE id=?", (m["id"],))
+        except Exception as e:
+            if trash_path and os.path.exists(trash_path):
+                try:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    shutil.move(trash_path, path)
+                except OSError:
+                    pass
+            QMessageBox.critical(self, "تعذّر الحذف", str(e))
+            return
+        self._deleted_stack.append((record, trash_path))
+        self._refresh_all(None)
+        self.status.showMessage("تم الحذف. اضغط Ctrl+Z داخل الجدول للتراجع.", 6000)
+
+    def _undo_delete(self):
+        if not self._deleted_stack:
+            return
+        record, trash_path = self._deleted_stack[-1]
+        rel = record["rel_path"]
+        path = full_path(rel)
+        restored_path = ""
+        if trash_path and os.path.exists(trash_path):
+            if os.path.exists(path):
+                rel = unique_rel(rel)
+                path = full_path(rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            try:
+                shutil.move(trash_path, path)
+                restored_path = path
+            except OSError as e:
+                QMessageBox.warning(self, "تعذّر التراجع", str(e))
+                return
+        record = dict(record)
+        record["rel_path"] = rel
+        cols = ["id", "year", "seq", "received_date", "scan_date", "sender_id",
+                "dept_id", "subject", "importance", "reply_status", "due_date",
+                "reply_no", "reply_date", "ref_no", "ref_date", "pages",
+                "rel_path", "notes"]
+        try:
+            with db() as c:
+                c.execute(
+                    f"INSERT INTO mail({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                    tuple(record.get(col) for col in cols))
+        except Exception as e:
+            if restored_path and os.path.exists(restored_path) and trash_path:
+                try:
+                    shutil.move(restored_path, trash_path)
+                except OSError:
+                    pass
+            QMessageBox.critical(self, "تعذّر التراجع", str(e))
+            return
+        self._deleted_stack.pop()
+        self._refresh_all(record["id"])
+
+    def _open_pdf(self, *_):
+        if not self.current_id:
+            return
+        m = get_mail(self.current_id)
+        if m["importance"] == "سري" and not self._require_unlock():
+            return
+        path = full_path(m["rel_path"])
+        if not os.path.exists(path):
+            box = QMessageBox(self)
+            box.setWindowTitle("ملف مفقود")
+            box.setText("لم يُعثر على الملف على القرص.\nيمكنك إعادة ربطه بملف PDF موجود أو إعادة مسحه.")
+            b_link = box.addButton("اختيار ملف", QMessageBox.AcceptRole)
+            b_rescan = box.addButton("إعادة مسح", QMessageBox.ActionRole)
+            box.addButton("إغلاق", QMessageBox.RejectRole)
+            box.exec_()
+            if box.clickedButton() == b_link:
+                src, _f = QFileDialog.getOpenFileName(self, "اختر ملف PDF", "", "PDF (*.pdf)")
+                if src:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    shutil.copy2(src, path)
+                    self._refresh_all(m["id"])
+            elif box.clickedButton() == b_rescan:
+                d = ScanDialog(self, replace_mail=m)
+                d.mail_saved.connect(lambda mid: self._refresh_all(mid or m["id"]))
+                d.exec_()
+                self._refresh_all(m["id"])
+            return
+        try:
+            open_path(path)
+        except Exception as e:
+            QMessageBox.warning(self, "تعذّر الفتح", str(e))
+
+    # ── كلمة السر ────────────────────────────────────────────────────────────
+    def _ask_pw(self, title, label):
+        pw, ok = QInputDialog.getText(self, title, label, QLineEdit.Password)
+        return pw if ok else None
+
+    def _set_new_password(self):
+        a = self._ask_pw("كلمة السر", "كلمة السر الجديدة:")
+        if not a:
+            return False
+        if a != self._ask_pw("كلمة السر", "أعد كتابتها للتأكيد:"):
+            QMessageBox.warning(self, "كلمة السر", "الكلمتان غير متطابقتين.")
+            return False
+        set_password(a)
+        return True
+
+    def _change_password(self):
+        if get_setting("pw_hash"):
+            old = self._ask_pw("كلمة السر", "كلمة السر الحالية:")
+            if old is None:
+                return
+            if not check_password(old):
+                QMessageBox.warning(self, "كلمة السر", "كلمة السر غير صحيحة.")
+                return
+        if self._set_new_password():
+            QMessageBox.information(self, "كلمة السر", "تم حفظ كلمة السر.")
+
+    def _require_unlock(self):
+        now = datetime.now()
+        if self.unlock_until and now < self.unlock_until:
+            self.unlock_until = now + timedelta(minutes=10)
+            return True
+        if not get_setting("pw_hash"):
+            QMessageBox.information(self, "بريد سري", "لم تُحدَّد كلمة سر بعد. حدّدها الآن.")
+            if not self._set_new_password():
+                return False
+        else:
+            pw = self._ask_pw("بريد سري", "أدخل كلمة السر:")
+            if pw is None:
+                return False
+            if not check_password(pw):
+                QMessageBox.warning(self, "بريد سري", "كلمة السر غير صحيحة.")
+                return False
+        self.unlock_until = now + timedelta(minutes=10)
+        return True

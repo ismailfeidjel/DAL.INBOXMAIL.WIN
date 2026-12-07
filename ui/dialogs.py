@@ -1,0 +1,459 @@
+"""
+نوافذ الإدخال: الجهة، المصلحة، المراسلة، ومعاينة الصفحات.
+"""
+
+import difflib
+from datetime import date
+
+from PyQt5.QtCore import QDate, QLocale, QSize, Qt
+from PyQt5.QtGui import QIcon, QKeySequence, QPixmap, QTransform
+from PyQt5.QtWidgets import (
+    QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDateEdit, QDialog,
+    QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListView,
+    QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton,
+    QRadioButton, QShortcut, QSpinBox, QToolButton, QVBoxLayout, QWidget
+)
+
+from config import CATEGORIES, IMPORTANCE, REPLY
+from database import db
+from repository import add_sender, next_seq
+from ui.icons import make_nav_icon
+from ui.widgets import opt_date, opt_val, with_clear
+
+
+class SenderDialog(QDialog):
+    def __init__(self, parent, row=None):
+        super().__init__(parent)
+        self.row = row
+        self.setWindowTitle("تعديل جهة" if row else "إضافة جهة")
+        self.setMinimumWidth(400)
+        lay = QVBoxLayout(self)
+        f = QFormLayout()
+        self.ed_name = QLineEdit(row["name"] if row else "")
+        self.cmb_cat = QComboBox()
+        self.cmb_cat.addItems(CATEGORIES)
+        if row:
+            self.cmb_cat.setCurrentText(row["category"])
+        self.ed_addr = QLineEdit(row["address"] if row else "")
+        self.ed_phone = QLineEdit(row["phone"] if row else "")
+        self.ed_notes = QLineEdit(row["notes"] if row else "")
+        for lbl, w in [("اسم الجهة", self.ed_name), ("التصنيف", self.cmb_cat),
+                       ("العنوان", self.ed_addr), ("الهاتف", self.ed_phone),
+                       ("ملاحظات", self.ed_notes)]:
+            f.addRow(lbl, w)
+        lay.addLayout(f)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("حفظ")
+        bb.button(QDialogButtonBox.Cancel).setText("إلغاء")
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _ok(self):
+        name = self.ed_name.text().strip()
+        if not name:
+            QMessageBox.warning(self, "بيانات ناقصة", "يرجى إدخال اسم الجهة.")
+            return
+        sid = self.row["id"] if self.row else -1
+        with db() as c:
+            others = c.execute("SELECT name FROM senders WHERE id<>?", (sid,)).fetchall()
+        names = [r["name"] for r in others]
+        if name.lower() in [n.lower() for n in names]:
+            QMessageBox.warning(self, "اسم مكرر", "توجد جهة بهذا الاسم مسبقًا.")
+            return
+        close = [n for n in names if difflib.SequenceMatcher(None, name, n).ratio() >= 0.85]
+        if close and QMessageBox.question(
+                self, "اسم مشابه", f"يوجد اسم مشابه جدًا: «{close[0]}».\nهل تريد المتابعة؟",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.accept()
+
+    def values(self):
+        return dict(name=self.ed_name.text().strip(), category=self.cmb_cat.currentText(),
+                    address=self.ed_addr.text().strip(), phone=self.ed_phone.text().strip(),
+                    notes=self.ed_notes.text().strip())
+
+
+class DeptDialog(QDialog):
+    def __init__(self, parent, row=None):
+        super().__init__(parent)
+        self.row = row
+        self.setWindowTitle("تعديل مصلحة" if row else "إضافة مصلحة")
+        self.setMinimumWidth(400)
+        lay = QVBoxLayout(self)
+        f = QFormLayout()
+        self.ed_name = QLineEdit(row["name"] if row else "")
+        self.ed_addr = QLineEdit(row["address"] if row else "")
+        self.ed_phone = QLineEdit(row["phone"] if row else "")
+        self.ed_notes = QLineEdit(row["notes"] if row else "")
+        for lbl, w in [("اسم المصلحة", self.ed_name), ("العنوان", self.ed_addr),
+                       ("الهاتف", self.ed_phone), ("ملاحظات", self.ed_notes)]:
+            f.addRow(lbl, w)
+        lay.addLayout(f)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("حفظ")
+        bb.button(QDialogButtonBox.Cancel).setText("إلغاء")
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _ok(self):
+        name = self.ed_name.text().strip()
+        if not name:
+            QMessageBox.warning(self, "بيانات ناقصة", "يرجى إدخال اسم المصلحة.")
+            return
+        did = self.row["id"] if self.row else -1
+        with db() as c:
+            names = [r["name"] for r in c.execute(
+                "SELECT name FROM departments WHERE id<>?", (did,))]
+        if name.casefold() in {n.casefold() for n in names}:
+            QMessageBox.warning(self, "اسم مكرر", "توجد مصلحة بهذا الاسم مسبقًا.")
+            return
+        self.accept()
+
+    def values(self):
+        return dict(name=self.ed_name.text().strip(),
+                    address=self.ed_addr.text().strip(),
+                    phone=self.ed_phone.text().strip(),
+                    notes=self.ed_notes.text().strip())
+
+
+class MailDialog(QDialog):
+    """نموذج بيانات المراسلة: إضافة يدوية (تجريبية) أو تعديل. يُعاد استعماله مع المسح لاحقًا."""
+
+    def __init__(self, parent, row=None, scan_pages=0, prefill=None, thumbs=None):
+        super().__init__(parent)
+        self.row = row
+        self.prefill = prefill
+        self.scan_pages = scan_pages
+        self.setWindowTitle("تعديل مراسلة" if row else
+                            ("بيانات المراسلة" if scan_pages
+                             else "إضافة مراسلة (يدوية - تجريبية)"))
+        self.setMinimumWidth(500)
+        lay = QVBoxLayout(self)
+        self.thumb_strip = None
+        if thumbs:                                   # شريط مصغّرات للعرض فقط
+            lay.addWidget(QLabel("صفحات المراسلة:"))
+            strip = QListWidget()
+            strip.setViewMode(QListView.IconMode)
+            strip.setFlow(QListView.LeftToRight)
+            strip.setWrapping(False)
+            strip.setMovement(QListView.Static)
+            strip.setDragDropMode(QAbstractItemView.NoDragDrop)
+            strip.setIconSize(QSize(54, 72))
+            strip.setFixedHeight(112)
+            strip.setSelectionMode(QAbstractItemView.NoSelection)
+            for i, pm in enumerate(thumbs):
+                it = QListWidgetItem(QIcon(pm.scaled(54, 72, Qt.KeepAspectRatio,
+                                                     Qt.SmoothTransformation)), str(i + 1))
+                it.setData(Qt.UserRole, i)
+                strip.addItem(it)
+            self.thumb_strip = strip
+            lay.addWidget(strip)
+        if prefill:
+            b_same = QPushButton("نفس معلومات السابقة (الجهة وتاريخ الاستلام)")
+            b_same.clicked.connect(self._apply_prefill)
+            lay.addWidget(b_same)
+        self.form = f = QFormLayout()
+
+        self.lbl_num = QLabel()
+        self.lbl_num.setStyleSheet("font-weight:bold;color:#3C3489;font-size:15px;")
+        self.dt_recv = QDateEdit()
+        self.dt_recv.setCalendarPopup(True)
+        self.dt_recv.setDisplayFormat("yyyy-MM-dd")
+        self.dt_recv.setLocale(QLocale(QLocale.English))
+        self.dt_recv.setDate(QDate.fromString(row["received_date"], "yyyy-MM-dd")
+                             if row else QDate.currentDate())
+        self.dt_recv.dateChanged.connect(self._upd_num)
+
+        self.cmb_sender = QComboBox()
+        self.cmb_sender.setEditable(False)
+        btn_add = QToolButton()
+        btn_add.setIcon(make_nav_icon("add"))
+        btn_add.setIconSize(QSize(20, 20))
+        btn_add.setToolTip("إضافة جهة جديدة")
+        btn_add.clicked.connect(self._new_sender)
+        sw = QWidget()
+        sh = QHBoxLayout(sw)
+        sh.setContentsMargins(0, 0, 0, 0)
+        sh.addWidget(self.cmb_sender, 1)
+        sh.addWidget(btn_add)
+
+        self.cmb_dept = QComboBox()
+        self.cmb_dept.addItem("—", None)
+        with db() as c:
+            for r in c.execute("SELECT id,name FROM departments WHERE active=1 OR id=? ORDER BY name",
+                               (row["dept_id"] if row else -1,)):
+                self.cmb_dept.addItem(r["name"], r["id"])
+        if row and row["dept_id"]:
+            self.cmb_dept.setCurrentIndex(max(0, self.cmb_dept.findData(row["dept_id"])))
+
+        self.ed_subject = QLineEdit(row["subject"] if row else "")
+        self.cmb_imp = QComboBox()
+        self.cmb_imp.addItems(IMPORTANCE)
+        if row:
+            self.cmb_imp.setCurrentText(row["importance"])
+        # رقم مراسلة المرسل: سنة / رقم، والسنة الحالية جاهزة
+        ref_parts = (row["ref_no"] if row else "").split("/")
+        ref_number = ref_parts[0] if len(ref_parts) > 1 else (ref_parts[0] if ref_parts else "")
+        ref_year = ref_parts[1] if len(ref_parts) > 1 else str(date.today().year)
+        self.ed_refno_year = QLineEdit(ref_year)
+        self.ed_refno_number = QLineEdit(ref_number if row else "")
+        for ed, ph, width in [(self.ed_refno_year, "السنة", 70),
+                              (self.ed_refno_number, "الرقم", 110)]:
+            ed.setPlaceholderText(ph)
+            ed.setMaxLength(10)
+            ed.setFixedWidth(width)
+            ed.setAlignment(Qt.AlignCenter)
+        refno_w = QWidget()
+        refno_l = QHBoxLayout(refno_w)
+        refno_l.setContentsMargins(0, 0, 0, 0)
+        refno_l.addWidget(QLabel("السنة"))
+        refno_l.addWidget(self.ed_refno_year)
+        refno_l.addWidget(QLabel("/"))
+        refno_l.addWidget(QLabel("الرقم"))
+        refno_l.addWidget(self.ed_refno_number)
+        refno_l.addStretch()
+        self.w_refno = refno_w
+        # تاريخ مراسلة المرسل: سنة وشهر جاهزان، واليوم فارغ
+        ref_date_parts = (row["ref_date"] if row else "").split("-")
+        today = date.today()
+        self.ed_ref_year = QLineEdit(ref_date_parts[0] if len(ref_date_parts) == 3 else str(today.year))
+        self.ed_ref_month = QLineEdit(ref_date_parts[1] if len(ref_date_parts) == 3 else f"{today.month:02d}")
+        self.ed_ref_day = QLineEdit(ref_date_parts[2] if len(ref_date_parts) == 3 else "")
+        for ed, ph, width in [(self.ed_ref_year, "السنة", 70),
+                              (self.ed_ref_month, "الشهر", 55),
+                              (self.ed_ref_day, "اليوم", 55)]:
+            ed.setPlaceholderText(ph)
+            ed.setMaxLength(4 if ed is self.ed_ref_year else 2)
+            ed.setFixedWidth(width)
+            ed.setAlignment(Qt.AlignCenter)
+        refdate_w = QWidget()
+        refdate_l = QHBoxLayout(refdate_w)
+        refdate_l.setContentsMargins(0, 0, 0, 0)
+        for lbl, ed in [("السنة", self.ed_ref_year), ("الشهر", self.ed_ref_month),
+                        ("اليوم", self.ed_ref_day)]:
+            refdate_l.addWidget(QLabel(lbl))
+            refdate_l.addWidget(ed)
+        refdate_l.addStretch()
+        self.w_ref = refdate_w
+
+        self.rb = {}
+        grp = QButtonGroup(self)
+        rw = QWidget()
+        rh = QHBoxLayout(rw)
+        rh.setContentsMargins(0, 0, 0, 0)
+        for key in ("need", "none", "done"):
+            b = QRadioButton(REPLY[key])
+            grp.addButton(b)
+            rh.addWidget(b)
+            self.rb[key] = b
+            b.toggled.connect(self._sync)
+        self.rb[row["reply_status"] if row else "none"].setChecked(True)
+        self.dt_due = opt_date(row["due_date"] if row else "")
+        self.ed_rno = QLineEdit(row["reply_no"] if row else "")
+        self.dt_rdate = opt_date(row["reply_date"] if row else "")
+        self.sp_pages = QSpinBox()
+        self.sp_pages.setRange(1, 500)
+        self.sp_pages.setValue(row["pages"] if row else (scan_pages or 3))
+        self.sp_pages.setEnabled(not row and not scan_pages)
+        self.ed_notes = QPlainTextEdit(row["notes"] if row else "")
+        self.ed_notes.setFixedHeight(60)
+
+        self.w_due, self.w_rdate = with_clear(self.dt_due), with_clear(self.dt_rdate)
+        f.addRow("رقم الوارد", self.lbl_num)
+        f.addRow("تاريخ الاستلام", self.dt_recv)
+        f.addRow("الجهة المرسلة", sw)
+        f.addRow("المصلحة المعنية", self.cmb_dept)
+        f.addRow("الموضوع", self.ed_subject)
+        f.addRow("الأهمية", self.cmb_imp)
+        f.addRow("رقم مراسلة المرسل", self.w_refno)
+        f.addRow("تاريخ مراسلة المرسل", self.w_ref)
+        f.addRow("الرد", rw)
+        f.addRow("آخر أجل للرد", self.w_due)
+        f.addRow("رقم الرد", self.ed_rno)
+        f.addRow("تاريخ الرد", self.w_rdate)
+        f.addRow("ملاحظات", self.ed_notes)
+        lay.addLayout(f)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("حفظ")
+        bb.button(QDialogButtonBox.Cancel).setText("إلغاء")
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+        self._fill_senders(row["sender_id"] if row else None)
+        self._upd_num()
+        self._ready = True
+        self._sync()
+
+    def thumb_order(self):
+        if not self.thumb_strip:
+            return []
+        return [self.thumb_strip.item(i).data(Qt.UserRole)
+                for i in range(self.thumb_strip.count())]
+
+    def _fill_senders(self, select_id=None):
+        self.cmb_sender.clear()
+        with db() as c:
+            for r in c.execute("SELECT id,name FROM senders WHERE active=1 OR id=? ORDER BY name",
+                               (select_id or -1,)):
+                self.cmb_sender.addItem(r["name"], r["id"])
+        i = self.cmb_sender.findData(select_id) if select_id else -1
+        self.cmb_sender.setCurrentIndex(i)
+
+    def _new_sender(self):
+        d = SenderDialog(self)
+        if d.exec_() == QDialog.Accepted:
+            self._fill_senders(add_sender(d.values()))
+
+    def _upd_num(self):
+        if self.row:
+            self.lbl_num.setText(f"{self.row['seq']} / {self.row['year']}  (مقفل)")
+        else:
+            y = self.dt_recv.date().year()
+            self.lbl_num.setText(f"{next_seq(y)} / {y}  (يُمنح تلقائيًا)")
+
+    def _apply_prefill(self):
+        p = self.prefill or {}
+        if p.get("sender_id"):
+            i = self.cmb_sender.findData(p["sender_id"])
+            if i >= 0:
+                self.cmb_sender.setCurrentIndex(i)
+        if p.get("received_date"):
+            self.dt_recv.setDate(QDate.fromString(p["received_date"], "yyyy-MM-dd"))
+        if p.get("dept_id"):
+            i = self.cmb_dept.findData(p["dept_id"])
+            if i >= 0:
+                self.cmb_dept.setCurrentIndex(i)
+
+    def _ref_no_value(self):
+        number = self.ed_refno_number.text().strip()
+        year = self.ed_refno_year.text().strip()
+        if not number:
+            return ""
+        return f"{number}/{year}" if year else number
+
+    def _ref_date_value(self):
+        day = self.ed_ref_day.text().strip()
+        if not day:
+            return ""
+        try:
+            return date(int(self.ed_ref_year.text()), int(self.ed_ref_month.text()),
+                        int(day)).isoformat()
+        except (TypeError, ValueError):
+            return None
+
+    def _sync(self):
+        if not getattr(self, "_ready", False):      # أثناء بناء النموذج
+            return
+        need, done = self.rb["need"].isChecked(), self.rb["done"].isChecked()
+        for w, show in [(self.w_due, need), (self.ed_rno, done), (self.w_rdate, done)]:
+            w.setVisible(show)
+            lb = self.form.labelForField(w)
+            if lb:
+                lb.setVisible(show)
+
+    def _ok(self):
+        if not self.cmb_sender.currentData():
+            QMessageBox.warning(self, "جهة غير صحيحة",
+                                "اختر الجهة من القائمة، أو أضفها بزر +.")
+            return
+        if not self.ed_subject.text().strip():
+            QMessageBox.warning(self, "بيانات ناقصة", "يرجى إدخال الموضوع.")
+            return
+        if self.rb["done"].isChecked() and (not self.ed_rno.text().strip() or not opt_val(self.dt_rdate)):
+            QMessageBox.warning(self, "بيانات ناقصة", "رقم الرد وتاريخه إلزاميان عند اختيار «تم الرد».")
+            return
+        if self.row and self.dt_recv.date().year() != self.row["year"]:
+            QMessageBox.warning(self, "لا يمكن تغيير السنة",
+                                "السنة مرتبطة برقم الوارد واسم الملف، ويمكن التعديل داخل السنة نفسها فقط.")
+            self.dt_recv.setDate(QDate.fromString(self.row["received_date"], "yyyy-MM-dd"))
+            return
+        rd = self._ref_date_value()
+        if rd is None:
+            QMessageBox.warning(self, "تاريخ غير صحيح",
+                                "تحقق من سنة وشهر ويوم تاريخ مراسلة المرسل.")
+            return
+        if rd and rd > self.dt_recv.date().toString("yyyy-MM-dd") and QMessageBox.question(
+                self, "تنبيه", "تاريخ المراسلة بعد تاريخ الاستلام، هل أنت متأكد؟",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.accept()
+
+    def values(self):
+        st = next(k for k, b in self.rb.items() if b.isChecked())
+        return dict(
+            received_date=self.dt_recv.date().toString("yyyy-MM-dd"),
+            sender_id=self.cmb_sender.currentData(), dept_id=self.cmb_dept.currentData(),
+            subject=self.ed_subject.text().strip(), importance=self.cmb_imp.currentText(),
+            ref_no=self._ref_no_value(), ref_date=self._ref_date_value() or "",
+            reply_status=st,
+            due_date=opt_val(self.dt_due) if st == "need" else "",
+            reply_no=self.ed_rno.text().strip() if st == "done" else "",
+            reply_date=opt_val(self.dt_rdate) if st == "done" else "",
+            notes=self.ed_notes.toPlainText().strip(), pages=self.sp_pages.value())
+
+
+class PageViewerDialog(QDialog):
+    """عارض كبير لقراءة الصفحة قبل توزيعها، مع تنقل بالأسهم."""
+
+    def __init__(self, parent, pages, index):
+        super().__init__(parent)
+        self.pages, self.index = pages, index
+        self.setWindowTitle("عارض الصفحات")
+        screen = QApplication.primaryScreen()
+        if screen:
+            available = screen.availableGeometry()
+            self.resize(min(1100, int(available.width() * 0.9)),
+                        min(950, int(available.height() * 0.92)))
+        lay = QVBoxLayout(self)
+        self.lbl = QLabel()
+        self.lbl.setAlignment(Qt.AlignCenter)
+        self.lbl.setObjectName("preview")
+        lay.addWidget(self.lbl, 1)
+        row = QHBoxLayout()
+        self.b_prev = QPushButton("◀ السابق")
+        self.b_next = QPushButton("التالي ▶")
+        self.lbl_no = QLabel()
+        self.lbl_no.setAlignment(Qt.AlignCenter)
+        b_close = QPushButton("إغلاق")
+        self.b_prev.clicked.connect(lambda: self._move(-1))
+        self.b_next.clicked.connect(lambda: self._move(1))
+        b_close.clicked.connect(self.close)
+        row.addWidget(self.b_prev)
+        row.addWidget(self.lbl_no, 1)
+        row.addWidget(self.b_next)
+        row.addWidget(b_close)
+        lay.addLayout(row)
+        QShortcut(QKeySequence(Qt.Key_Left), self, activated=lambda: self._move(1))
+        QShortcut(QKeySequence(Qt.Key_Right), self, activated=lambda: self._move(-1))
+        self._show()
+
+    def _move(self, step):
+        self.index = min(len(self.pages) - 1, max(0, self.index + step))
+        self._show()
+
+    def _show(self):
+        p = self.pages[self.index]
+        pm = QPixmap(p["path"])
+        if p["rot"]:
+            pm = pm.transformed(QTransform().rotate(p["rot"]),
+                                Qt.SmoothTransformation)
+        self._pix = pm
+        self.lbl_no.setText(f"صفحة {self.index + 1} من {len(self.pages)}")
+        self.b_prev.setEnabled(self.index > 0)
+        self.b_next.setEnabled(self.index < len(self.pages) - 1)
+        self._render()
+
+    def _render(self):
+        size = self.lbl.size()
+        if size.width() > 50 and size.height() > 50:
+            self.lbl.setPixmap(self._pix.scaled(
+                size, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_pix"):
+            self._render()

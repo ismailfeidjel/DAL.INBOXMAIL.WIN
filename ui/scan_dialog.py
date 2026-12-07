@@ -1,0 +1,904 @@
+"""
+نافذة المسح: المصغّرات، التحديد، التدوير، وحفظ كل مراسلة.
+"""
+
+import os
+import shutil
+import tempfile
+import uuid
+
+from PyQt5.QtCore import QEvent, QRect, QSize, QTimer, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPixmap, QTransform
+from PyQt5.QtWidgets import (
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QGroupBox,
+    QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem, QMenu,
+    QMessageBox, QProgressBar, QPushButton, QScrollArea, QSlider, QSplitter,
+    QVBoxLayout, QWidget
+)
+
+from config import SCAN_DEFAULTS
+from database import db, get_setting, set_setting
+from paths import full_path
+from pdf_tools import append_pages_to_pdf, make_pdf_writer, truncate_pdf
+from repository import create_mail, get_mail
+from scanner import NO_SCANNER, ScanWorker, list_wia_devices, probe_scanner, simulating
+from ui.dialogs import MailDialog, PageViewerDialog
+from ui.icons import make_nav_icon
+
+
+class ScanDialog(QDialog):
+    mail_saved = pyqtSignal(int)
+    TW, TH = 110, 150
+
+    def __init__(self, parent, append_mail=None, replace_mail=None):
+        super().__init__(parent)
+        self.append_mail = append_mail
+        self.replace_mail = replace_mail
+        title = ("إضافة صفحات إلى مراسلة" if append_mail else
+                 "إعادة مسح مراسلة" if replace_mail else "مسح جديد")
+        self.setWindowTitle(title + (" — وضع المحاكاة" if simulating() else ""))
+        screen = QApplication.primaryScreen()
+        if screen:
+            available = screen.availableGeometry()
+            self.resize(min(1400, int(available.width() * 0.94)),
+                        min(900, int(available.height() * 0.92)))
+        else:
+            self.resize(1250, 760)
+        self.workdir = tempfile.mkdtemp(prefix="inmail_")
+        self.pages, self.undo_stack, self.saves = [], [], []   # الصفحات بالترتيب، لقطات التراجع، سجل الحفظ
+        self.prefill, self.worker = None, None
+        self._rescan_uid = self._insert_at = None
+        self._thumbs, self._icons = {}, {}
+        self._pix_path, self._pix, self.zoom = None, None, None  # None = ملاءمة
+        self.thumb_w, self.thumb_h = self.TW, self.TH
+        self._scan_mode, self._scan_count, self._stop_requested = None, 0, False
+        self.caps = dict(flatbed=True, feeder=False)
+        self._build()
+        self._refresh_devices()
+        self._rebuild([])
+        QTimer.singleShot(0, lambda: self._rebuild([]))
+
+    # ── البناء ───────────────────────────────────────────────────────────────
+    def _btn(self, text, fn, name="", icon=None):
+        b = QPushButton(text)
+        if name:
+            b.setObjectName(name)
+        if icon:
+            b.setIcon(make_nav_icon(icon))
+            b.setIconSize(QSize(20, 20))
+        b.clicked.connect(fn)
+        return b
+
+    def _build(self):
+        lay = QVBoxLayout(self)
+        if simulating():
+            lb = QLabel("وضع المحاكاة: لا يوجد ماسح حقيقي. تُنشأ صفحات وهمية لتجربة الواجهة.")
+            lb.setStyleSheet("background:#FFF1CC;color:#4A3000;border-radius:6px;padding:6px;")
+            lay.addWidget(lb)
+        # شريط أدوات مجمّع: مسح / تعديل / إعدادات
+        def group(title, widgets):
+            box = QGroupBox(title)
+            row = QHBoxLayout(box)
+            row.setContentsMargins(8, 4, 8, 6)
+            row.setSpacing(5)
+            for w in widgets:
+                row.addWidget(w)
+            return box
+
+        self.b_glass = self._btn("مسح من الزجاج", lambda: self._start_scan("glass"), "primary", "scan")
+        self.b_feed = self._btn("مسح كل الأوراق", lambda: self._start_scan("feeder"), "primary", "feeder")
+        self.b_stop = self._btn("إيقاف", self._stop_scan, "danger", "stop")
+        self.b_stop.setEnabled(False)
+        self.b_stop.hide()
+        self.chk_after = QCheckBox("إدراج بعد المحددة")
+        scan_group = group("المسح", [self.b_glass, self.b_feed, self.b_stop, self.chk_after])
+
+        self.cmb_dev = QComboBox()
+        self.cmb_dev.setMinimumWidth(170)
+        self.cmb_dev.currentIndexChanged.connect(self._probe)
+        self.cmb_mode = QComboBox()
+        self.cmb_mode.addItem("إعدادات الزجاج", "glass")
+        self.cmb_mode.addItem("إعدادات التغذية", "feeder")
+        self.cmb_mode.currentIndexChanged.connect(self._load_mode_settings)
+        self.cmb_dpi, self.cmb_color = QComboBox(), QComboBox()
+        for d in (150, 200, 300, 600):
+            self.cmb_dpi.addItem(f"{d} DPI", d)
+        self.cmb_color.addItem("رمادي", "Gray")
+        self.cmb_color.addItem("ألوان", "Color")
+        self.cmb_dpi.currentIndexChanged.connect(self._save_mode_settings)
+        self.cmb_color.currentIndexChanged.connect(self._save_mode_settings)
+        self.b_refresh_devices = self._btn("", self._refresh_devices, icon="refresh")
+        self.b_refresh_devices.setToolTip("تحديث قائمة الماسحات")
+        self.thumb_slider = QSlider(Qt.Horizontal)
+        self.thumb_slider.setRange(80, 220)
+        self.thumb_slider.setValue(self.thumb_w)
+        self.thumb_slider.setFixedWidth(90)
+        self.thumb_slider.setToolTip("حجم المصغّرات (أو Ctrl + عجلة الفأرة)")
+        self.thumb_slider.valueChanged.connect(self._set_thumb_size)
+        settings_group = group("الإعدادات", [self.cmb_dev, self.b_refresh_devices,
+                                            self.cmb_mode, self.cmb_dpi, self.cmb_color,
+                                            QLabel("المصغّرات"), self.thumb_slider])
+
+        self.b_rescan = self._btn("إعادة مسح", self._rescan, icon="rescan")
+        rotate_r = self._btn("", lambda: self._rotate(90), icon="rotate")
+        rotate_r.setToolTip("تدوير يمين")
+        rotate_l = self._btn("", lambda: self._rotate(270), icon="undo")
+        rotate_l.setToolTip("تدوير يسار")
+        rotate_180 = self._btn("", lambda: self._rotate(180), icon="refresh")
+        rotate_180.setToolTip("تدوير 180")
+        shift_r = self._btn("", lambda: self._shift(-1), icon="shift")
+        shift_r.setToolTip("تقديم")
+        shift_l = self._btn("", lambda: self._shift(1), icon="shift")
+        shift_l.setToolTip("تأخير")
+        b_delete = self._btn("", self._delete, "danger", "delete")
+        b_delete.setToolTip("حذف")
+        b_undo = self._btn("", self._undo, icon="undo")
+        b_undo.setToolTip("تراجع")
+        self.b_select_unsaved = self._btn("تحديد غير المحفوظ", self._select_unsaved, icon="select")
+        self.b_preview = self._btn("المعاينة", lambda: self._set_preview_open(self.b_preview.isChecked()), icon="eye")
+        self.b_preview.setCheckable(True)
+        self.b_preview.setChecked(False)
+        self.tools = [rotate_r, rotate_l, rotate_180, shift_r, shift_l,
+                      b_delete, b_undo, self.b_select_unsaved, self.b_preview]
+        edit_group = group("التعديل", [self.b_rescan, *self.tools])
+
+        r1 = QHBoxLayout()
+        r1.addWidget(scan_group)
+        r1.addStretch()
+        r1.addWidget(settings_group)
+        lay.addLayout(r1)
+        r2 = QHBoxLayout()
+        r2.addWidget(edit_group)
+        r2.addStretch()
+        lay.addLayout(r2)
+
+        sp = QSplitter(Qt.Horizontal)
+        self.grid = QListWidget()
+        self.grid.setViewMode(QListView.IconMode)
+        self.grid.setIconSize(QSize(self.thumb_w, self.thumb_h))
+        self.grid.setGridSize(QSize(self.thumb_w + 26, self.thumb_h + 30))
+        grid_font = self.grid.font()
+        grid_font.setPointSize(9)
+        self.grid.setFont(grid_font)
+        self.grid.setResizeMode(QListView.Adjust)
+        self.grid.setMovement(QListView.Snap)       # Snap item to grid
+        self.grid.setDragDropMode(QAbstractItemView.InternalMove)
+        self.grid.setDefaultDropAction(Qt.MoveAction)
+        self.grid.setDragEnabled(True)
+        self.grid.setAcceptDrops(True)
+        self.grid.setDropIndicatorShown(True)
+        self.grid.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.grid.setSpacing(4)
+        self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.grid.customContextMenuRequested.connect(self._page_context_menu)
+        self.grid.itemDoubleClicked.connect(self._open_viewer)
+        self.grid.viewport().installEventFilter(self)
+        self.grid.itemSelectionChanged.connect(self._on_sel)
+        self.grid.model().rowsMoved.connect(self._on_moved)
+        sp.addWidget(self.grid)
+        right = QWidget()
+        self.preview_widget = right
+        self._preview_open = False
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.lbl_prev = QLabel("معاينة الصفحة المحددة")
+        self.lbl_prev.setAlignment(Qt.AlignCenter)
+        self.scroll.setWidget(self.lbl_prev)
+        rl.addWidget(self.scroll, 1)
+        zr = QHBoxLayout()
+        for text, fn in [("تكبير +", lambda: self._zoom_step(1.25)),
+                         ("تصغير −", lambda: self._zoom_step(0.8)),
+                         ("ملاءمة", lambda: self._set_zoom(None))]:
+            zr.addWidget(self._btn(text, fn))
+        rl.addLayout(zr)
+        sp.addWidget(right)
+        self._splitter = sp
+        right.hide()                         # المعاينة مغلقة افتراضيًا
+        sp.setSizes([1200, 0])
+        lay.addWidget(sp, 1)
+
+        bot = QHBoxLayout()
+        self.lbl_count = QLabel()
+        self.lbl_count.setStyleSheet("font-size:15px; font-weight:bold;")
+        self.pbar = QProgressBar()
+        self.pbar.setRange(0, 0)
+        self.pbar.setFixedWidth(160)
+        self.pbar.setVisible(False)
+        self.lbl_prog = QLabel("")
+        self.lbl_prog.setStyleSheet("color:#534AB7;")
+        bot.addWidget(self.lbl_count)
+        bot.addWidget(self.pbar)
+        bot.addWidget(self.lbl_prog)
+        bot.addStretch()
+        self.b_undo_save = self._btn("تراجع عن آخر حفظ", self._undo_last_save, "danger", "undo")
+        save_text = ("إضافة المحدد إلى المراسلة" if self.append_mail else
+                     "حفظ المحدد بدل الملف المفقود" if self.replace_mail else
+                     "حفظ المحدد كمراسلة")
+        self.b_save = self._btn(save_text, self._save_selected, "primary", "save")
+        self.b_undo_save.hide()
+        bot.addWidget(self.b_undo_save)
+        bot.addWidget(self.b_save)
+        lay.addLayout(bot)
+
+    # ── الماسح ───────────────────────────────────────────────────────────────
+    def _refresh_devices(self):
+        names = list_wia_devices()
+        last = get_setting("scan_device")
+        self.cmb_dev.blockSignals(True)
+        self.cmb_dev.clear()
+        for n in names:
+            self.cmb_dev.addItem(n, n)
+        if not names:
+            self.cmb_dev.addItem(NO_SCANNER, None)
+        self.cmb_dev.setCurrentIndex(max(0, self.cmb_dev.findData(last)))
+        self.cmb_dev.blockSignals(False)
+        mode = get_setting("scan_mode", "glass")
+        self.cmb_mode.blockSignals(True)
+        self.cmb_mode.setCurrentIndex(max(0, self.cmb_mode.findData(mode)))
+        self.cmb_mode.blockSignals(False)
+        self._load_mode_settings()
+        self._probe()
+
+    def _load_mode_settings(self, *_):
+        mode = self.cmb_mode.currentData() or "glass"
+        dpi, color = SCAN_DEFAULTS[mode]
+        self.cmb_dpi.blockSignals(True)
+        self.cmb_color.blockSignals(True)
+        self.cmb_dpi.setCurrentIndex(max(0, self.cmb_dpi.findData(
+            int(get_setting(f"scan_dpi_{mode}", str(dpi))))))
+        self.cmb_color.setCurrentIndex(max(0, self.cmb_color.findData(
+            get_setting(f"scan_color_{mode}", color))))
+        self.cmb_dpi.blockSignals(False)
+        self.cmb_color.blockSignals(False)
+
+    def _save_mode_settings(self, *_):
+        mode = self.cmb_mode.currentData() or "glass"
+        if self.cmb_dpi.currentData():
+            set_setting(f"scan_dpi_{mode}", str(self.cmb_dpi.currentData()))
+        if self.cmb_color.currentData():
+            set_setting(f"scan_color_{mode}", self.cmb_color.currentData())
+
+    def _probe(self, *_):
+        name = self.cmb_dev.currentData()
+        self.caps = probe_scanner(name) if name else dict(flatbed=False, feeder=False)
+        self._busy(False)
+
+    def _busy(self, b):
+        running = bool(b)
+        self.b_glass.setEnabled(self.caps["flatbed"] and not running)
+        self.b_feed.setEnabled(self.caps["feeder"] and not running)
+        self.b_rescan.setEnabled(self.caps["flatbed"] and not running)
+        self.b_feed.setToolTip("" if self.caps["feeder"] else "هذا الماسح لا يدعم التغذية التلقائية")
+        for widget in [self.chk_after, self.cmb_dev, self.b_refresh_devices,
+                       self.cmb_mode, self.cmb_dpi, self.cmb_color,
+                       self.thumb_slider, *self.tools, self.b_save]:
+            widget.setEnabled(not running)
+        self.b_stop.setVisible(running and self._scan_mode == "feeder")
+        self.b_stop.setEnabled(running and self._scan_mode == "feeder"
+                               and not self._stop_requested)
+        self.b_undo_save.setVisible(bool(self.saves))
+        self.b_undo_save.setEnabled(bool(self.saves) and not running)
+        self.pbar.setVisible(running)
+
+    def _start_scan(self, mode, rescan_uid=None):
+        if self.worker and self.worker.isRunning():
+            return
+        name = self.cmb_dev.currentData()
+        if not name:
+            QMessageBox.warning(self, "لا ماسح", "لم يُعثر على ماسح.\nتأكد من التوصيل ثم اضغط «تحديث».")
+            return
+        if self.cmb_mode.currentData() != mode:
+            self.cmb_mode.blockSignals(True)
+            self.cmb_mode.setCurrentIndex(max(0, self.cmb_mode.findData(mode)))
+            self.cmb_mode.blockSignals(False)
+            self._load_mode_settings()
+        dpi, color = self.cmb_dpi.currentData(), self.cmb_color.currentData()
+        set_setting("scan_device", name)
+        set_setting("scan_mode", mode)
+        set_setting(f"scan_dpi_{mode}", str(dpi))
+        set_setting(f"scan_color_{mode}", color)
+        self._push()
+        sel = self._sel_indices()
+        self._insert_at = sel[-1] + 1 if (self.chk_after.isChecked() and sel and not rescan_uid) else None
+        self._rescan_uid = rescan_uid
+        self._scan_mode, self._scan_count, self._stop_requested = mode, 0, False
+        self._busy(True)
+        self.worker = ScanWorker(self.workdir, name, mode, dpi, color, simulating(), len(self.pages) + 1)
+        self.worker.page.connect(self._on_page)
+        self.worker.progress.connect(self.lbl_prog.setText)
+        self.worker.done.connect(self._on_done)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.start()
+
+    def _stop_scan(self):
+        if self.worker and self.worker.isRunning():
+            self._stop_requested = True
+            self.worker.request_stop()
+            self.b_stop.setEnabled(False)
+            self.lbl_prog.setText("جارٍ الإيقاف بعد الصفحة الحالية ...")
+
+    def _on_page(self, path, dpi):
+        self._scan_count += 1
+        if self._scan_mode == "feeder":
+            self.lbl_prog.setText(f"صفحة {self._scan_count}...")
+        p = dict(uid=uuid.uuid4().hex, path=path, rot=0, dpi=dpi, saved=None,
+                 split_after=False)
+        sel = self._sel_uids()
+        at = len(self.pages)
+        if self._rescan_uid:
+            idx = [i for i, q in enumerate(self.pages) if q["uid"] == self._rescan_uid]
+            if idx:
+                at = idx[0]
+                self.pages[at] = p
+            else:
+                self.pages.append(p)
+            self._rescan_uid = None
+        else:
+            if self._insert_at is not None:
+                at = self._insert_at
+                self._insert_at += 1
+            self.pages.insert(at, p)
+        self._rebuild(sel)
+        self.grid.scrollToItem(self.grid.item(at))
+
+    def _on_done(self, n):
+        self.worker.wait()
+        mode, stopped = self._scan_mode, self._stop_requested
+        self._scan_mode = None
+        self._busy(False)
+        self.lbl_prog.setText(f"توقف المسح بعد {n} صفحة" if stopped
+                              else f"تم مسح {n} صفحة")
+        if mode == "feeder":
+            QApplication.beep()          # صوت قصير عند انتهاء الدفعة
+
+    def _on_failed(self, msg):
+        self.worker.wait()
+        self._scan_mode = None
+        self._busy(False)
+        self.lbl_prog.setText("")
+        QMessageBox.warning(self, "المسح", msg)
+
+    def _rescan(self):
+        sel = [p for p in self._sel_pages() if not p["saved"]]
+        if len(sel) != 1:
+            QMessageBox.information(self, "إعادة المسح", "حدّد صفحة واحدة غير محفوظة لإعادة مسحها.")
+            return
+        self._start_scan("glass", rescan_uid=sel[0]["uid"])
+
+    # ── الحالة والتراجع ──────────────────────────────────────────────────────
+    def _push(self):
+        self.undo_stack.append([dict(p) for p in self.pages])
+        del self.undo_stack[:-50]
+
+    def _undo(self):
+        if not self.undo_stack:
+            return
+        keep = {p["uid"]: p["saved"] for p in self.pages}      # حالة الحفظ لا تُلغى بالتراجع
+        self.pages = self.undo_stack.pop()
+        for p in self.pages:
+            p["saved"] = keep.get(p["uid"], p["saved"])
+        self._rebuild([])
+
+    def _sel_uids(self):
+        return [self.grid.item(i).data(Qt.UserRole) for i in range(len(self.pages))
+                if self.grid.item(i).isSelected()]
+
+    def _sel_indices(self):
+        return [i for i in range(len(self.pages)) if self.grid.item(i).isSelected()]
+
+    def _sel_pages(self):
+        return [self.pages[i] for i in self._sel_indices()]
+
+    def _select_unsaved(self):
+        for i, p in enumerate(self.pages):
+            self.grid.item(i).setSelected(not p["saved"])
+
+    # ── مجموعات التقسيم ──────────────────────────────────────────────────────
+    def _group_ids(self):
+        ids, group = [], 0
+        for p in self.pages:
+            ids.append(group)
+            if p.get("split_after"):
+                group += 1
+        return ids
+
+    def _next_group_indices(self):
+        start = next((i for i, p in enumerate(self.pages) if not p["saved"]), None)
+        if start is None:
+            return []
+        out = []
+        for i in range(start, len(self.pages)):
+            if self.pages[i]["saved"]:
+                break
+            out.append(i)
+            if self.pages[i].get("split_after"):
+                break
+        return out
+
+    def _select_next_group(self):
+        idx = self._next_group_indices()
+        for i in range(self.grid.count()):
+            self.grid.item(i).setSelected(i in idx)
+        if idx:
+            self.grid.scrollToItem(self.grid.item(idx[0]))
+        return idx
+
+    def _save_next_group(self):
+        if not self._select_next_group():
+            QMessageBox.information(self, "حفظ المجموعة", "لا توجد صفحات غير موزعة.")
+            return
+        self._save_selected()
+
+    def _toggle_split(self, index=None):
+        if index is None:
+            sel = self._sel_indices()
+            index = sel[-1] if sel else None
+        if index is None or not (0 <= index < len(self.pages)):
+            QMessageBox.information(self, "التقسيم", "حدّد صفحة أولًا.")
+            return
+        p = self.pages[index]
+        if p["saved"]:
+            return
+        self._push()
+        p["split_after"] = not p.get("split_after")
+        self._rebuild(self._sel_uids())
+
+    def _open_viewer(self, item):
+        index = self.grid.row(item)
+        if index == len(self.pages):
+            self._start_scan("glass")       # النقرة المزدوجة على + تمسح صفحة
+        elif 0 <= index < len(self.pages):
+            PageViewerDialog(self, self.pages, index).exec_()
+
+    def _page_context_menu(self, pos):
+        item = self.grid.itemAt(pos)
+        if item is None:
+            return
+        index = self.grid.row(item)
+        if index >= len(self.pages):
+            return
+        if not self.pages[index]["saved"] and not item.isSelected():
+            for i in range(self.grid.count()):
+                self.grid.item(i).setSelected(i == index)
+        menu = QMenu(self)
+        saved = bool(self.pages[index]["saved"])
+        actions = [
+            ("تدوير يمين", lambda: self._rotate(90)),
+            ("تدوير يسار", lambda: self._rotate(270)),
+            ("تدوير 180", lambda: self._rotate(180)),
+            ("حذف", self._delete),
+            ("إعادة مسح", self._rescan),
+            ("مسح إدراجًا بعدها", lambda: self._insert_scan_after(index)),
+        ]
+        for text, fn in actions:
+            action = menu.addAction(text)
+            action.setEnabled(not saved)
+            action.triggered.connect(fn)
+        menu.exec_(self.grid.viewport().mapToGlobal(pos))
+
+    def _insert_scan_after(self, index):
+        for i in range(self.grid.count()):
+            self.grid.item(i).setSelected(i == index)
+        self.chk_after.setChecked(True)
+        self._start_scan("glass")
+
+    def _set_preview_open(self, open_preview):
+        self._preview_open = bool(open_preview)
+        self.b_preview.setChecked(self._preview_open)
+        self.preview_widget.setVisible(self._preview_open)
+        if self._preview_open:
+            self._splitter.setSizes([760, 440])
+            self._on_sel()
+        else:
+            self._splitter.setSizes([1200, 0])
+
+    def _set_thumb_size(self, width):
+        self.thumb_w = int(width)
+        self.thumb_h = int(width * self.TH / self.TW)
+        self._icons.clear()
+        self.grid.setIconSize(QSize(self.thumb_w, self.thumb_h))
+        self.grid.setGridSize(QSize(self.thumb_w + 26, self.thumb_h + 30))
+        self._rebuild(self._sel_uids())
+
+    def eventFilter(self, obj, event):
+        if obj is self.grid.viewport() and event.type() == QEvent.Resize:
+            QTimer.singleShot(0, lambda: self._rebuild(self._sel_uids())
+                              if self.grid.count() != len(self.pages) + self._placeholder_count()
+                              else None)
+        if (obj is self.grid.viewport() and event.type() == QEvent.Wheel
+                and event.modifiers() & Qt.ControlModifier):
+            step = 10 if event.angleDelta().y() > 0 else -10
+            self.thumb_slider.setValue(self.thumb_slider.value() + step)
+            return True
+        return super().eventFilter(obj, event)
+
+    def _rotate(self, deg):
+        sel = [p for p in self._sel_pages() if not p["saved"]]
+        if not sel:
+            return
+        keep = self._sel_uids()
+        self._push()
+        for p in sel:
+            p["rot"] = (p["rot"] + deg) % 360
+        self._rebuild(keep)
+
+    def _delete(self):
+        sel = {p["uid"] for p in self._sel_pages() if not p["saved"]}
+        if not sel:
+            return
+        self._push()
+        self.pages = [p for p in self.pages if p["uid"] not in sel]
+        self._rebuild([])
+
+    def _shift(self, d):
+        idx = self._sel_indices()
+        if not idx or any(self.pages[i]["saved"] for i in idx):
+            return
+        keep = self._sel_uids()
+        self._push()
+        order = idx if d < 0 else idx[::-1]
+        for i in order:
+            j = i + d
+            if 0 <= j < len(self.pages) and j not in idx:
+                self.pages[i], self.pages[j] = self.pages[j], self.pages[i]
+                idx = [j if x == i else x for x in idx]
+        self._rebuild(keep)
+
+    def _on_moved(self, *_):
+        """سحب وإفلات: المصدر الحقيقي للترتيب هو الشبكة بعد الإفلات."""
+        order = [self.grid.item(i).data(Qt.UserRole) for i in range(self.grid.count())
+                 if self.grid.item(i).data(Qt.UserRole)]
+        by = {p["uid"]: p for p in self.pages}
+        if set(order) != set(by) or order == [p["uid"] for p in self.pages]:
+            return
+        self._push()
+        self.pages = [by[u] for u in order]
+        self._rebuild(self._sel_uids())
+
+    # ── الشبكة والمعاينة ─────────────────────────────────────────────────────
+    def _base(self, path):
+        if path not in self._thumbs:
+            self._thumbs[path] = QImage(path).scaled(self.TW * 3, self.TH * 3, Qt.KeepAspectRatio,
+                                                     Qt.SmoothTransformation)
+        return self._thumbs[path]
+
+    GROUP_COLORS = ["#EEEDFE", "#E6F4EA", "#FFF1CC", "#FCE8E9",
+                    "#E3F2FD", "#F3E8FD", "#E0F2F1", "#FFF3E0"]
+
+    def _icon(self, p, group=0):
+        key = (p["uid"], p["rot"], p["saved"], p.get("split_after"),
+               group, self.thumb_w, self.thumb_h)
+        if key in self._icons:
+            return self._icons[key]
+        img = self._base(p["path"])
+        if p["rot"]:
+            img = img.transformed(QTransform().rotate(p["rot"]), Qt.SmoothTransformation)
+        img = img.scaled(self.thumb_w, self.thumb_h, Qt.KeepAspectRatio,
+                         Qt.SmoothTransformation)
+        pm = QPixmap(self.thumb_w, self.thumb_h)
+        pm.fill(QColor("#FFFFFF"))
+        qp = QPainter(pm)
+        qp.drawImage((self.thumb_w - img.width()) // 2,
+                     (self.thumb_h - img.height()) // 2, img)
+        if p["saved"]:
+            qp.fillRect(0, 0, self.thumb_w, self.thumb_h, QColor(255, 255, 255, 150))
+            r = QRect(0, self.thumb_h // 2 - 13, self.thumb_w, 26)
+            qp.fillRect(r, QColor("#0F6E56"))
+            qp.setPen(QColor("#FFFFFF"))
+            qp.drawText(r, Qt.AlignCenter, f"✓ {p['saved']}")
+        qp.setPen(QColor("#D3D1C7"))
+        qp.drawRect(0, 0, self.thumb_w - 1, self.thumb_h - 1)
+        qp.end()
+        self._icons[key] = pm
+        return pm
+
+    def _label(self, i, p):
+        return f"{i + 1}" + (f"  ✓ {p['saved']}" if p["saved"] else "")
+
+    def _empty_icon(self, next_slot=False):
+        pm = QPixmap(self.thumb_w, self.thumb_h)
+        pm.fill(QColor("#FBFAF7"))
+        qp = QPainter(pm)
+        qp.setRenderHint(QPainter.Antialiasing)
+        pen = qp.pen()
+        pen.setColor(QColor("#534AB7" if next_slot else "#D3D1C7"))
+        pen.setWidth(2 if next_slot else 1)
+        pen.setStyle(Qt.DashLine)
+        qp.setPen(pen)
+        qp.drawRoundedRect(2, 2, self.thumb_w - 4, self.thumb_h - 4, 6, 6)
+        if next_slot:
+            pen.setStyle(Qt.SolidLine)
+            pen.setWidth(4)
+            qp.setPen(pen)
+            cx, cy, r = self.thumb_w // 2, self.thumb_h // 2, 18
+            qp.drawLine(cx - r, cy, cx + r, cy)
+            qp.drawLine(cx, cy - r, cx, cy + r)
+        qp.end()
+        return pm
+
+    def _placeholder_count(self):
+        cell_w = max(1, self.grid.gridSize().width())
+        cell_h = max(1, self.grid.gridSize().height())
+        viewport = self.grid.viewport().size()
+        cols = max(1, viewport.width() // cell_w) if viewport.width() else 6
+        rows = max(1, viewport.height() // cell_h) if viewport.height() else 3
+        capacity = cols * rows
+        if len(self.pages) < capacity:
+            # مجموع الصفحات والأماكن الشاغرة ثابت بقدر المساحة الظاهرة
+            return capacity - len(self.pages)
+        # بعد امتلاء المساحة الظاهرة: أكمل الصف الحالي فقط لمكان +
+        return (cols - (len(self.pages) % cols)) % cols or cols
+
+    def _rebuild(self, select=()):
+        self.grid.blockSignals(True)
+        self.grid.clear()
+        label_font = QFont(self.grid.font())
+        label_font.setPointSize(9)
+        for i, p in enumerate(self.pages):
+            it = QListWidgetItem(QIcon(self._icon(p)), self._label(i, p))
+            it.setData(Qt.UserRole, p["uid"])
+            it.setFont(label_font)
+            it.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            if p["saved"]:
+                it.setFlags(Qt.ItemIsEnabled)           # لا تحديد ولا سحب للمحفوظ
+            self.grid.addItem(it)
+            if p["uid"] in select:
+                it.setSelected(True)
+        for j in range(self._placeholder_count()):
+            it = QListWidgetItem(QIcon(self._empty_icon(j == 0)), "")
+            it.setData(Qt.UserRole, None)
+            it.setFont(label_font)
+            it.setFlags(Qt.ItemIsEnabled)               # مكان شاغر: لا تحديد ولا سحب
+            self.grid.addItem(it)
+        self.grid.blockSignals(False)
+        self._update_counter()
+        self._on_sel()
+
+    def _relabel(self):
+        for i, p in enumerate(self.pages):
+            self.grid.item(i).setText(self._label(i, p))
+
+    def _update_counter(self):
+        total = len(self.pages)
+        saved = sum(1 for p in self.pages if p["saved"])
+        unsaved = total - saved
+        if total and unsaved == 0:
+            badge = ('<span style="background:#C8E6C9;color:#1B5E20;'
+                     f'padding:2px 8px;">غير موزعة 0</span>')
+        elif unsaved:
+            badge = ('<span style="background:#FFF1CC;color:#7A4D00;'
+                     f'padding:2px 8px;">غير موزعة {unsaved}</span>')
+        else:
+            badge = "غير موزعة 0"
+        self.lbl_count.setText(
+            f"محفوظ {saved} من {total} صفحة · {badge}"
+            f" · مراسلات محفوظة {len(self.saves)}")
+        self.b_undo_save.setVisible(bool(self.saves))
+        self.b_undo_save.setEnabled(bool(self.saves))
+
+    def _on_sel(self):
+        sel = self._sel_pages()
+        self._show(sel[-1] if sel else None)
+
+    def _show(self, p):
+        if not p:
+            self._pix = self._pix_path = None
+            self.lbl_prev.setPixmap(QPixmap())
+            self.lbl_prev.setText("معاينة الصفحة المحددة")
+            self.lbl_prev.adjustSize()
+            return
+        if self._pix_path != p["path"]:
+            self._pix, self._pix_path = QPixmap(p["path"]), p["path"]
+        self._cur_rot = p["rot"]
+        self._render()
+
+    def _render(self):
+        if not self._pix:
+            return
+        pm = self._pix.transformed(QTransform().rotate(self._cur_rot), Qt.SmoothTransformation) \
+            if self._cur_rot else self._pix
+        viewport = self.scroll.viewport().size()
+        if self.zoom is None:                    # ملاءمة: الصفحة كاملة دون تمرير
+            self.scroll.setWidgetResizable(True)
+            self.lbl_prev.setPixmap(pm.scaled(
+                max(50, viewport.width() - 6), max(50, viewport.height() - 6),
+                Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            self.scroll.setWidgetResizable(False)
+            w = max(120, int((viewport.width() - 6) * self.zoom))
+            self.lbl_prev.setPixmap(pm.scaledToWidth(w, Qt.SmoothTransformation))
+            self.lbl_prev.adjustSize()
+
+    def _zoom_step(self, factor):
+        current = 1.0 if self.zoom is None else self.zoom
+        self._set_zoom(current * factor)
+
+    def _set_zoom(self, z):
+        self.zoom = None if z is None else min(5.0, max(0.3, z))
+        self._render()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "grid") and self.grid.count() != len(self.pages) + self._placeholder_count():
+            self._rebuild(self._sel_uids())
+        if getattr(self, "_pix", None) and getattr(self, "_preview_open", False):
+            self._render()
+
+    # ── الحفظ كمراسلة ────────────────────────────────────────────────────────
+    def _save_selected(self):
+        sel = [p for p in self._sel_pages() if not p["saved"]]
+        if not sel:
+            QMessageBox.information(self, "حفظ", "حدّد الصفحات أولًا (Ctrl أو Shift لتحديد عدة صفحات).")
+            return
+        spec = [(p["path"], p["rot"], p["dpi"]) for p in sel]
+        target = self.append_mail or self.replace_mail
+
+        if target:
+            mid = target["id"]
+            m = get_mail(mid)
+            if not m:
+                QMessageBox.warning(self, "تعذّر الحفظ", "المراسلة المطلوبة غير موجودة.")
+                return
+            path = full_path(m["rel_path"])
+            old_pages = m["pages"]
+            backup_path = ""
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                if self.append_mail:
+                    if not os.path.exists(path):
+                        raise FileNotFoundError("ملف المراسلة مفقود، فلا يمكن إضافة صفحات إليه.")
+                    append_pages_to_pdf(path, spec)
+                    new_pages = old_pages + len(sel)
+                    action = "append"
+                else:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    if os.path.exists(path):
+                        backup_path = os.path.join(
+                            self.workdir, f"replaced_{mid}_{uuid.uuid4().hex}.pdf")
+                        shutil.copy2(path, backup_path)
+                    tmp_path = os.path.join(
+                        os.path.dirname(path), f".rescan_{uuid.uuid4().hex}.pdf")
+                    try:
+                        make_pdf_writer(spec, m["received_date"])(
+                            tmp_path, m["seq"], m["year"])
+                        os.replace(tmp_path, path)
+                    finally:
+                        if os.path.exists(tmp_path):
+                            os.remove(tmp_path)
+                    new_pages = len(sel)
+                    action = "replace"
+                try:
+                    with db() as c:
+                        c.execute("UPDATE mail SET pages=? WHERE id=?",
+                                  (new_pages, mid))
+                except Exception:
+                    if action == "append":
+                        truncate_pdf(path, old_pages)
+                    elif backup_path and os.path.exists(backup_path):
+                        shutil.copy2(backup_path, path)
+                    raise
+            except Exception as e:
+                QApplication.restoreOverrideCursor()
+                QMessageBox.critical(self, "تعذّر الحفظ", f"لم تُحفظ الصفحات:\n{e}")
+                return
+            QApplication.restoreOverrideCursor()
+            tag = f"{m['seq']}/{m['year']}"
+            for p in sel:
+                p["saved"] = tag
+                p["split_after"] = False
+            self.saves.append((action, mid, [p["uid"] for p in sel],
+                               old_pages, backup_path))
+            self.undo_stack.clear()
+            self._rebuild([])
+            self.lbl_prog.setText(
+                f"تمت إضافة الصفحات إلى المراسلة {tag}" if action == "append"
+                else f"تمت إعادة مسح المراسلة {tag}")
+            self.mail_saved.emit(mid)
+            return
+
+        d = MailDialog(self, scan_pages=len(sel), prefill=self.prefill,
+                       thumbs=[self._icon(p) for p in sel])
+        if d.exec_() != QDialog.Accepted:
+            return
+        order = d.thumb_order()
+        if len(order) == len(sel) and set(order) == set(range(len(sel))):
+            sel = [sel[i] for i in order]
+            spec = [(p["path"], p["rot"], p["dpi"]) for p in sel]
+        v = d.values()
+        writer = make_pdf_writer(spec, v["received_date"])
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            mid = create_mail(v, len(sel), writer=writer)
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "تعذّر الحفظ", f"لم تُحفظ المراسلة:\n{e}")
+            return
+        QApplication.restoreOverrideCursor()
+        m = get_mail(mid)
+        tag = f"{m['seq']}/{m['year']}"
+        for p in sel:
+            p["saved"] = tag
+            p["split_after"] = False
+        self.saves.append(("new", mid, [p["uid"] for p in sel], 0, ""))
+        self.undo_stack.clear()      # لا يلغي Ctrl+Z صفحات محفوظة من الشبكة
+        self.prefill = dict(sender_id=v["sender_id"], received_date=v["received_date"], dept_id=v["dept_id"])
+        self._rebuild([])
+        for i, p in enumerate(self.pages):
+            if not p["saved"]:
+                self.grid.item(i).setSelected(True)
+                self.grid.scrollToItem(self.grid.item(i))
+                break
+        self.lbl_prog.setText(f"تم حفظ المراسلة {tag}")
+        self.mail_saved.emit(mid)
+
+    def _undo_last_save(self):
+        if not self.saves:
+            return
+        action, mid, uids, old_pages, backup_path = self.saves[-1]
+        m = get_mail(mid)
+        if not m:
+            return
+        messages = {
+            "new": (f"سيُحذف ملف وسجل المراسلة {m['seq']}/{m['year']} وتعود صفحاتها إلى الشبكة.\n"
+                    "رقمها لن يُعاد استخدامه. هل تتابع؟"),
+            "append": "ستُحذف الصفحات المضافة من نهاية PDF وتعود إلى الشبكة. هل تتابع؟",
+            "replace": "سيُستعاد ملف PDF السابق وتعود الصفحات الجديدة إلى الشبكة. هل تتابع؟",
+        }
+        if QMessageBox.question(
+                self, "تراجع عن الحفظ", messages[action],
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        path = full_path(m["rel_path"])
+        try:
+            if action == "new":
+                if os.path.exists(path):
+                    os.remove(path)
+                with db() as c:
+                    c.execute("DELETE FROM mail WHERE id=?", (mid,))
+            elif action == "append":
+                truncate_pdf(path, old_pages)
+                with db() as c:
+                    c.execute("UPDATE mail SET pages=? WHERE id=?", (old_pages, mid))
+            else:
+                if backup_path and os.path.exists(backup_path):
+                    shutil.copy2(backup_path, path)
+                elif os.path.exists(path):
+                    os.remove(path)
+                with db() as c:
+                    c.execute("UPDATE mail SET pages=? WHERE id=?", (old_pages, mid))
+        except Exception as e:
+            QMessageBox.warning(self, "تعذّر التراجع", str(e))
+            return
+        self.saves.pop()
+        self.undo_stack.clear()
+        for p in self.pages:
+            if p["uid"] in uids:
+                p["saved"] = None
+        self._rebuild(uids)
+        self.mail_saved.emit(0 if action == "new" else mid)
+
+    # ── الإغلاق الآمن ────────────────────────────────────────────────────────
+    def _can_close(self):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "المسح جارٍ", "انتظر انتهاء المسح ثم أغلق النافذة.")
+            return False
+        n = sum(1 for p in self.pages if not p["saved"])
+        if n and QMessageBox.question(
+                self, "صفحات غير محفوظة",
+                f"توجد {n} صفحة غير محفوظة وستضيع عند الإغلاق.\nهل تريد الإغلاق؟",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return False
+        shutil.rmtree(self.workdir, ignore_errors=True)
+        return True
+
+    def reject(self):
+        if self._can_close():
+            super().reject()
+
+    def closeEvent(self, e):
+        if self._can_close():
+            e.accept()
+        else:
+            e.ignore()
