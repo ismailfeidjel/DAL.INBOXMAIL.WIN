@@ -6,18 +6,19 @@ import os
 import sqlite3
 from datetime import date
 
-from PyQt5.QtCore import QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor
+from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QBrush, QColor, QPainter, QPixmap
 from PyQt5.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
-    QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget
+    QAbstractButton, QButtonGroup, QComboBox, QDialog, QFileDialog, QFrame,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QProgressBar,
+    QPushButton, QScrollArea, QVBoxLayout, QWidget
 )
 
 import paths
-from config import MONTHS_AR, REPLY
+from config import APP_NAME, MONTHS_AR, REPLY, SCAN_DEFAULTS, SEED_SAMPLE, SIMULATE_SCANNER
 from database import db, get_setting
 from importer import import_senders, read_sender_import_file
-from paths import safe_name
+from paths import open_path, safe_name
 from repository import add_dept, add_sender, rename_sender_folder
 from ui.dialogs import DeptDialog, SenderDialog
 from ui.icons import make_nav_icon
@@ -328,32 +329,567 @@ class StatsPage(QWidget):
             self.t_top.setItem(r, 1, item(t["n"], True))
 
 
+class _Switch(QAbstractButton):
+    """مفتاح تشغيل بشكل عصري. الحالة محلية إلى أن تُربط الإعدادات لاحقًا."""
+
+    def __init__(self, checked=False):
+        super().__init__()
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedSize(46, 26)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#534AB7" if self.isChecked() else "#D3D1C7"))
+        painter.drawRoundedRect(0, 3, 46, 20, 10, 10)
+        painter.setBrush(QColor("#FFFFFF"))
+        # الواجهة من اليمين: التشغيل يحرّك القرص نحو البداية
+        knob_x = 2 if self.isChecked() else 24
+        painter.drawEllipse(knob_x, 2, 20, 20)
+        painter.end()
+
+
+class _ThemeCard(QFrame):
+    def __init__(self, key, title, mode):
+        super().__init__()
+        self.key = key
+        self.mode = mode
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedSize(168, 108)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 8)
+        lay.setSpacing(6)
+        self.preview = QLabel()
+        self.preview.setFixedHeight(62)
+        self.preview.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.caption = QLabel(title)
+        self.caption.setObjectName("themeCaption")
+        self.caption.setAlignment(Qt.AlignCenter)
+        self.caption.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self.preview)
+        lay.addWidget(self.caption)
+        self.set_selected(False)
+
+    def set_selected(self, selected):
+        self.setObjectName("themeOn" if selected else "themeOff")
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.preview.setPixmap(self._preview(selected))
+
+    def _preview(self, selected):
+        pix = QPixmap(148, 62)
+        if self.mode == "dark":
+            bg, panel, accent = QColor("#242422"), QColor("#343430"), QColor("#7A72D6")
+        elif self.mode == "system":
+            bg, panel, accent = QColor("#EEEDFE"), QColor("#FFFFFF"), QColor("#534AB7")
+        else:
+            bg, panel, accent = QColor("#F7F6F3"), QColor("#FFFFFF"), QColor("#534AB7")
+        pix.fill(bg)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(accent)
+        painter.drawRoundedRect(8, 8, 36, 46, 6, 6)
+        painter.setBrush(panel)
+        painter.drawRoundedRect(50, 8, 90, 14, 4, 4)
+        painter.drawRoundedRect(50, 28, 90, 26, 4, 4)
+        if selected:
+            painter.setBrush(QColor("#FFFFFF"))
+            painter.drawEllipse(18, 26, 12, 12)
+        painter.end()
+        return pix
+
+    def mousePressEvent(self, event):
+        self.parent().theme_picked(self.key)
+        super().mousePressEvent(event)
+
+
 class SettingsPage(QWidget):
     password_requested = pyqtSignal()
 
     def __init__(self):
         super().__init__()
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 20, 24, 20)
-        lay.setSpacing(14)
+        self._anchors = {}
+        self._nav_btns = {}
+        self._search_items = []
+        self._order = []
+        self._scroll_lock = False
+        self._theme_cards = {}
+        self._theme = "light"
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(12)
+        root.addWidget(self._build_hero())
+
+        search_box = QFrame()
+        search_box.setObjectName("searchBox")
+        search_lay = QHBoxLayout(search_box)
+        search_lay.setContentsMargins(12, 4, 12, 4)
+        search_icon = QLabel()
+        search_icon.setPixmap(make_nav_icon("search").pixmap(QSize(18, 18)))
+        self.search = QLineEdit()
+        self.search.setObjectName("settingsSearch")
+        self.search.setPlaceholderText("ابحث في الإعدادات: مسار، كلمة السر، الماسح، المظهر…")
+        self.search.textChanged.connect(self._apply_search)
+        search_lay.addWidget(search_icon)
+        search_lay.addWidget(self.search, 1)
+        root.addWidget(search_box)
+
+        self.notice = QLabel("")
+        self.notice.setObjectName("settingsNotice")
+        self.notice.setWordWrap(True)
+        self.notice.hide()
+        root.addWidget(self.notice)
+
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        body.addWidget(self._build_nav())
+        body.addWidget(self._build_content(), 1)
+        root.addLayout(body, 1)
+        self.refresh()
+
+    def _build_hero(self):
+        hero = QFrame()
+        hero.setObjectName("settingsHero")
+        lay = QHBoxLayout(hero)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(18)
+        text = QVBoxLayout()
+        text.setSpacing(4)
         title = QLabel("الإعدادات")
-        title.setObjectName("title")
-        lay.addWidget(title)
-        self.lbl_root = QLabel()
-        self.lbl_backup = QLabel()
-        self.lbl_last_backup = QLabel()
-        for lbl in (self.lbl_root, self.lbl_backup, self.lbl_last_backup):
-            lbl.setWordWrap(True)
-            lay.addWidget(lbl)
-        b_pw = QPushButton("تغيير كلمة سر البريد السري")
-        b_pw.setIcon(make_nav_icon("lock"))
-        b_pw.setIconSize(QSize(20, 20))
-        b_pw.clicked.connect(self.password_requested.emit)
-        lay.addWidget(b_pw)
+        title.setObjectName("settingsHeroTitle")
+        sub = QLabel("مكان واحد لمسار الأرشيف، النسخ الاحتياطي، المسح، الأمان، ومظهر البرنامج.")
+        sub.setObjectName("settingsHeroSub")
+        sub.setWordWrap(True)
+        text.addWidget(title)
+        text.addWidget(sub)
+        text.addStretch()
+        lay.addLayout(text, 1)
+        stats = QHBoxLayout()
+        stats.setSpacing(10)
+        self.stat_mail = self._stat_chip("0", "مراسلة")
+        self.stat_senders = self._stat_chip("0", "جهة")
+        self.stat_backup = self._stat_chip("—", "آخر نسخة")
+        for chip in (self.stat_mail, self.stat_senders, self.stat_backup):
+            stats.addWidget(chip)
+        lay.addLayout(stats)
+        return hero
+
+    def _stat_chip(self, value, caption):
+        chip = QFrame()
+        chip.setObjectName("heroStat")
+        chip.setFixedWidth(112)
+        lay = QVBoxLayout(chip)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(0)
+        val = QLabel(value)
+        val.setObjectName("heroStatValue")
+        val.setAlignment(Qt.AlignCenter)
+        cap = QLabel(caption)
+        cap.setObjectName("heroStatCaption")
+        cap.setAlignment(Qt.AlignCenter)
+        lay.addWidget(val)
+        lay.addWidget(cap)
+        chip.value_label = val
+        return chip
+
+    def _build_nav(self):
+        nav = QFrame()
+        nav.setObjectName("settingsNav")
+        nav.setFixedWidth(228)
+        lay = QVBoxLayout(nav)
+        lay.setContentsMargins(10, 14, 10, 14)
+        lay.setSpacing(4)
+        heading = QLabel("الأقسام")
+        heading.setObjectName("navHeading")
+        lay.addWidget(heading)
+        self._nav_group = QButtonGroup(self)
+        self._nav_group.setExclusive(True)
+        sections = [
+            ("general", "عام", "settings", "#534AB7"),
+            ("archive", "الأرشيف والنسخ", "folder", "#0F766E"),
+            ("scan", "المسح الضوئي", "scan", "#2563EB"),
+            ("security", "الأمان", "lock", "#B45309"),
+            ("look", "المظهر", "palette", "#7C3AED"),
+            ("about", "حول البرنامج", "info", "#64748B"),
+        ]
+        for key, text, icon, color in sections:
+            button = QPushButton(text)
+            button.setObjectName("settingsNav")
+            button.setIcon(make_nav_icon(icon, color))
+            button.setIconSize(QSize(18, 18))
+            button.setCursor(Qt.PointingHandCursor)
+            button.setCheckable(True)
+            button.clicked.connect(lambda _checked=False, k=key: self._scroll_to(k))
+            self._nav_group.addButton(button)
+            self._nav_btns[key] = button
+            self._order.append(key)
+            lay.addWidget(button)
+        self._nav_btns["general"].setChecked(True)
         lay.addStretch()
+        return nav
+
+    def _build_content(self):
+        scroll = QScrollArea()
+        scroll.setObjectName("settingsScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.viewport().setStyleSheet("background:transparent;")
+        self._scroll = scroll
+        content = QWidget()
+        content.setStyleSheet("background:transparent;")
+        self._content_lay = QVBoxLayout(content)
+        self._content_lay.setContentsMargins(0, 0, 2, 8)
+        self._content_lay.setSpacing(16)
+
+        self._add_general()
+        self._add_archive()
+        self._add_scan()
+        self._add_security()
+        self._add_look()
+        self._add_about()
+
+        self.empty = QLabel("لا توجد إعدادات مطابقة للبحث.")
+        self.empty.setObjectName("settingsEmpty")
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.hide()
+        self._content_lay.addWidget(self.empty)
+        self._content_lay.addStretch()
+        scroll.setWidget(content)
+        scroll.verticalScrollBar().valueChanged.connect(self._sync_nav)
+        return scroll
+
+    def _section(self, key, title, subtitle):
+        block = QWidget()
+        block.setStyleSheet("background:transparent;")
+        lay = QVBoxLayout(block)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        heading = QLabel(title)
+        heading.setObjectName("sectionTitle")
+        hint = QLabel(subtitle)
+        hint.setObjectName("rowHint")
+        hint.setWordWrap(True)
+        lay.addWidget(heading)
+        lay.addWidget(hint)
+        block.search_title = f"{title} {subtitle}"
+        self._anchors[key] = block
+        self._content_lay.addWidget(block)
+        return block, lay
+
+    def _card(self, parent_lay):
+        card = QFrame()
+        card.setObjectName("settingsCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(18, 6, 18, 6)
+        lay.setSpacing(0)
+        parent_lay.addWidget(card)
+        card._rows = []
+        return card, lay
+
+    def _row(self, card, card_lay, section, title, hint, control, last=False):
+        row = QFrame()
+        row.setObjectName("settingRowLast" if last else "settingRow")
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 12, 0, 12)
+        lay.setSpacing(16)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        label = QLabel(title)
+        label.setObjectName("rowTitle")
+        sub = QLabel(hint)
+        sub.setObjectName("rowHint")
+        sub.setWordWrap(True)
+        text.addWidget(label)
+        text.addWidget(sub)
+        lay.addLayout(text, 1)
+        lay.addWidget(control, 0, Qt.AlignVCenter)
+        card_lay.addWidget(row)
+        card._rows.append(row)
+        self._search_items.append((row, f"{title} {hint}", section))
+        return row
+
+    def _combo(self, items, current=0, width=168):
+        box = QComboBox()
+        box.setFixedWidth(width)
+        for item in items:
+            box.addItem(item)
+        box.setCurrentIndex(current)
+        return box
+
+    def _segment(self, labels, current=0):
+        wrap = QFrame()
+        wrap.setObjectName("segment")
+        lay = QHBoxLayout(wrap)
+        lay.setContentsMargins(3, 3, 3, 3)
+        lay.setSpacing(2)
+        group = QButtonGroup(wrap)
+        group.setExclusive(True)
+        for index, label in enumerate(labels):
+            button = QPushButton(label)
+            button.setObjectName("segmentBtn")
+            button.setCursor(Qt.PointingHandCursor)
+            button.setCheckable(True)
+            button.setChecked(index == current)
+            group.addButton(button)
+            lay.addWidget(button)
+        return wrap
+
+    def _later_button(self, text, name=None):
+        button = QPushButton(text)
+        if name:
+            button.setObjectName(name)
+        button.setCursor(Qt.PointingHandCursor)
+        button.clicked.connect(lambda _checked=False, label=text: self._show_later(label))
+        return button
+
+    def _add_general(self):
+        section, lay = self._section(
+            "general", "عام", "هوية الجهة على الختم، وسنة العمل، وسلوك أول تشغيل.")
+        card, rows = self._card(lay)
+        office = QLineEdit(APP_NAME)
+        office.setFixedWidth(220)
+        office.setPlaceholderText("الاسم الظاهر على الختم")
+        self._row(card, rows, section, "اسم الجهة على الختم",
+                  "يظهر لاحقًا على ختم المراسلة بجانب الرقم وتاريخ الاستلام.", office)
+        year = date.today().year
+        years = self._combo([str(year - 1), str(year), str(year + 1)], 1, 120)
+        self._row(card, rows, section, "سنة العمل",
+                  "السنة التي تُفتح عند بدء البرنامج وتُحسب عليها أرقام الوارد.", years)
+        self._row(card, rows, section, "لغة الواجهة",
+                  "العربية واتجاه اليمين إلى اليسار هما لغة البرنامج.",
+                  self._combo(["العربية"], 0, 140))
+        self._row(card, rows, section, "بيانات تجريبية عند أول تشغيل",
+                  "تملأ الأرشيف بجهات ومراسلات للتجربة فقط، ولا تُعاد إذا كانت القاعدة موجودة.",
+                  _Switch(SEED_SAMPLE), last=True)
+
+    def _add_archive(self):
+        section, lay = self._section(
+            "archive", "الأرشيف والنسخ", "مكان حفظ الملفات، ومجلد النسخ، وآخر نسخة أُخذت.")
+        pair = QHBoxLayout()
+        pair.setSpacing(12)
+        root_card = self._path_card("المجلد الرئيسي")
+        backup_card = self._path_card("مجلد النسخ الاحتياطي")
+        self.lbl_root = root_card.value
+        self.lbl_backup = backup_card.value
+        self.lbl_last_backup = backup_card.meta
+        open_root = QPushButton("فتح المجلد")
+        open_root.setCursor(Qt.PointingHandCursor)
+        open_root.clicked.connect(lambda: self._open_dir(paths.ROOT))
+        change_root = self._later_button("تغيير المسار")
+        root_card.actions.addWidget(open_root)
+        root_card.actions.addWidget(change_root)
+        root_card.actions.addStretch()
+        open_backup = QPushButton("فتح المجلد")
+        open_backup.setCursor(Qt.PointingHandCursor)
+        open_backup.clicked.connect(lambda: self._open_dir(paths.BACKUP_DIR))
+        backup_now = self._later_button("نسخ الآن")
+        backup_card.actions.addWidget(open_backup)
+        backup_card.actions.addWidget(backup_now)
+        backup_card.actions.addStretch()
+        pair.addWidget(root_card, 1)
+        pair.addWidget(backup_card, 1)
+        holder = QWidget()
+        holder.setLayout(pair)
+        lay.addWidget(holder)
+        self._search_items.append((holder, "المجلد الرئيسي مسار الأرشيف النسخ الاحتياطي فتح المجلد", section))
+
+        card, rows = self._card(lay)
+        self._row(card, rows, section, "نسخ احتياطي أسبوعي",
+                  "يحفظ نسخة من قاعدة البيانات عند مرور أسبوع على آخر نسخة.",
+                  _Switch(True))
+        self._row(card, rows, section, "استعادة من نسخة",
+                  "يعيد القاعدة من ملف نسخة سابق. الملفات المرتبطة تبقى في مجلد الأرشيف.",
+                  self._later_button("استعادة"), last=True)
+
+    def _path_card(self, caption):
+        card = QFrame()
+        card.setObjectName("pathCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(8)
+        cap = QLabel(caption)
+        cap.setObjectName("rowHint")
+        value = QLabel("—")
+        value.setObjectName("pathValue")
+        value.setWordWrap(True)
+        value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        value.setLayoutDirection(Qt.LeftToRight)
+        meta = QLabel("")
+        meta.setObjectName("rowHint")
+        meta.setWordWrap(True)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        lay.addWidget(cap)
+        lay.addWidget(value)
+        lay.addWidget(meta)
+        lay.addStretch()
+        lay.addLayout(actions)
+        card.value = value
+        card.meta = meta
+        card.actions = actions
+        return card
+
+    def _add_scan(self):
+        section, lay = self._section(
+            "scan", "المسح الضوئي", "القيم التي تُقترح عند فتح نافذة المسح. يمكن تغييرها هناك أيضًا.")
+        card, rows = self._card(lay)
+        glass_dpi, glass_color = SCAN_DEFAULTS["glass"]
+        feeder_dpi, feeder_color = SCAN_DEFAULTS["feeder"]
+        color_labels = {"Gray": "رمادي", "Color": "ملون", "BW": "أبيض وأسود"}
+        self._row(card, rows, section, "زجاج الماسح",
+                  "الدقة واللون المقترحان عند المسح من الزجاج.",
+                  self._combo([f"{glass_dpi} · {color_labels.get(glass_color, glass_color)}",
+                               "300 · ملون", "150 · رمادي"], 0, 150))
+        self._row(card, rows, section, "وحدة التغذية",
+                  "الدقة واللون المقترحان عند سحب الرزمة من المغذي.",
+                  self._combo([f"{feeder_dpi} · {color_labels.get(feeder_color, feeder_color)}",
+                               "300 · رمادي", "200 · أبيض وأسود"], 0, 160))
+        self._row(card, rows, section, "صوت عند انتهاء الصفحة",
+                  "تنبيه قصير بعد كل صفحة حتى لا تبقى العين على الشاشة.",
+                  _Switch(True))
+        self._row(card, rows, section, "ماسح تجريبي",
+                  "يرسم صفحات وهمية لتجربة الواجهة من غير جهاز متصل.",
+                  _Switch(SIMULATE_SCANNER), last=True)
+
+    def _add_security(self):
+        section, lay = self._section(
+            "security", "الأمان", "حماية المراسلات ذات الأهمية «سري» وقفل الجلسة.")
+        card, rows = self._card(lay)
+        password = QPushButton("تغيير كلمة السر")
+        password.setObjectName("primary")
+        password.setCursor(Qt.PointingHandCursor)
+        password.clicked.connect(self.password_requested.emit)
+        self._row(card, rows, section, "كلمة سر البريد السري",
+                  "تُطلب قبل فتح مراسلة سرية، وتبقى الجلسة مفتوحة عشر دقائق بعد النجاح.",
+                  password)
+        self._row(card, rows, section, "مدة بقاء الفتح",
+                  "بعد إدخال الكلمة الصحيحة، كم تبقى المراسلات السرية متاحة دون سؤال جديد.",
+                  self._combo(["٥ دقائق", "١٠ دقائق", "٣٠ دقيقة", "حتى إغلاق البرنامج"], 1, 170))
+        self._row(card, rows, section, "إخفاء الموضوع السري في الجدول",
+                  "يعرض «سري» مكان نص الموضوع إلى أن تُفتح الجلسة.",
+                  _Switch(False), last=True)
+
+    def _add_look(self):
+        section, lay = self._section(
+            "look", "المظهر", "اختر شكل الشاشة وكثافة الصفوف. التطبيق الفعلي للسمة يأتي لاحقًا.")
+        card, rows = self._card(lay)
+        themes = QWidget()
+        themes.theme_picked = self._pick_theme
+        theme_lay = QHBoxLayout(themes)
+        theme_lay.setContentsMargins(0, 4, 0, 4)
+        theme_lay.setSpacing(10)
+        for key, title, mode in (("light", "فاتح", "light"),
+                                 ("dark", "داكن", "dark"),
+                                 ("system", "تلقائي", "system")):
+            theme = _ThemeCard(key, title, mode)
+            theme.setParent(themes)
+            self._theme_cards[key] = theme
+            theme_lay.addWidget(theme)
+        theme_lay.addStretch()
+        self._pick_theme("light")
+        self._row(card, rows, section, "السمة",
+                  "الفاتح هو مظهر البرنامج الحالي. الداكن والتلقائي يظهران هنا للمعاينة.",
+                  themes)
+        self._row(card, rows, section, "كثافة الجدول",
+                  "مريح يترك مسافة أوضح بين المراسلات. مضغوط يعرض صفوفًا أكثر.",
+                  self._segment(["مريح", "مضغوط"], 0), last=True)
+
+    def _add_about(self):
+        section, lay = self._section(
+            "about", "حول البرنامج", "أرشفة المراسلات الورقية ومسحها وترقيمها حسب الجهة والسنة.")
+        card, rows = self._card(lay)
+        name = QLabel(APP_NAME)
+        name.setObjectName("rowTitle")
+        self._row(card, rows, section, "الجهة",
+                  "الاسم المستخدم في عنوان النافذة وعلى ختم الملف.", name)
+        kind = QLabel("سطح المكتب")
+        kind.setObjectName("rowTitle")
+        self._row(card, rows, section, "نوع النسخة",
+                  "برنامج محلي يحفظ الملفات وقاعدة البيانات على هذا الجهاز.", kind, last=True)
+
+    def _pick_theme(self, key):
+        self._theme = key
+        for name, card in self._theme_cards.items():
+            card.set_selected(name == key)
+
+    def _scroll_to(self, key):
+        anchor = self._anchors.get(key)
+        if anchor is None:
+            return
+        self._scroll_lock = True
+        for name, button in self._nav_btns.items():
+            button.setChecked(name == key)
+        self._scroll.verticalScrollBar().setValue(max(0, anchor.y() - 4))
+        QTimer.singleShot(80, lambda: setattr(self, "_scroll_lock", False))
+
+    def _sync_nav(self):
+        if self._scroll_lock or self.search.text().strip():
+            return
+        y = self._scroll.verticalScrollBar().value() + 24
+        current = self._order[0]
+        for key in self._order:
+            anchor = self._anchors.get(key)
+            if anchor is not None and anchor.isVisible() and anchor.y() <= y:
+                current = key
+        button = self._nav_btns.get(current)
+        if button is not None and not button.isChecked():
+            button.setChecked(True)
+
+    def _apply_search(self, text):
+        query = text.strip()
+        parents = {}
+        for widget, blob, parent in self._search_items:
+            parents.setdefault(parent, []).append((widget, blob))
+        any_hit = False
+        for parent, items in parents.items():
+            title = getattr(parent, "search_title", "")
+            section_hit = bool(query) and query in title
+            child_hit = False
+            for widget, blob in items:
+                visible = (not query) or section_hit or (query in blob)
+                widget.setVisible(visible)
+                child_hit = child_hit or visible
+            parent.setVisible(child_hit if query else True)
+            any_hit = any_hit or child_hit
+        self.empty.setVisible(bool(query) and not any_hit)
+        if query:
+            self._scroll.verticalScrollBar().setValue(0)
+
+    def _show_later(self, label):
+        self.notice.setText(f"«{label}» ظاهر في التصميم، وسيُربط تنفيذه في المرحلة القادمة.")
+        self.notice.show()
+
+    def _open_dir(self, path):
+        try:
+            open_path(path)
+        except Exception as exc:
+            self.notice.setText(f"تعذّر فتح المجلد: {exc}")
+            self.notice.show()
 
     def refresh(self):
-        self.lbl_root.setText(f"المجلد الرئيسي: {paths.ROOT}")
-        self.lbl_backup.setText(f"مجلد النسخ الاحتياطي: {paths.BACKUP_DIR}")
-        last = get_setting("last_backup") or "لا توجد"
-        self.lbl_last_backup.setText(f"آخر نسخة احتياطية: {last.replace('T', ' ')}")
+        self.lbl_root.setText(paths.ROOT or "—")
+        self.lbl_backup.setText(paths.BACKUP_DIR or "—")
+        last = get_setting("last_backup") or ""
+        if last:
+            shown = last.replace("T", "  ")
+            self.lbl_last_backup.setText(f"آخر نسخة: {shown}")
+            self.stat_backup.value_label.setText(shown[5:10] if len(shown) >= 10 else shown[:5])
+        else:
+            self.lbl_last_backup.setText("لا توجد نسخة بعد")
+            self.stat_backup.value_label.setText("—")
+        try:
+            with db() as conn:
+                mails = conn.execute("SELECT COUNT(*) AS n FROM mail").fetchone()["n"]
+                senders = conn.execute("SELECT COUNT(*) AS n FROM senders").fetchone()["n"]
+        except Exception:
+            mails, senders = 0, 0
+        self.stat_mail.value_label.setText(str(mails))
+        self.stat_senders.value_label.setText(str(senders))
+        root_card = self.lbl_root.parent()
+        if root_card is not None and hasattr(root_card, "meta"):
+            root_card.meta.setText("ملفات المراسلات ومجلدات الجهات تُحفظ هنا.")

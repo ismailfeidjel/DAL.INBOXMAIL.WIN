@@ -438,7 +438,10 @@ class MainWindow(QMainWindow):
         for p in (self.senders_page, self.depts_page, self.stats_page, self.settings_page):
             w = QWidget()
             wl = QVBoxLayout(w)
-            wl.setContentsMargins(20, 12, 20, 12)
+            if p is self.settings_page:
+                wl.setContentsMargins(18, 14, 18, 14)
+            else:
+                wl.setContentsMargins(20, 12, 20, 12)
             wl.addWidget(p)
             self.stack.addWidget(w)
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self.search.setFocus)

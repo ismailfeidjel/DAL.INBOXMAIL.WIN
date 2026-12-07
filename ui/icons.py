@@ -126,5 +126,21 @@ def make_nav_icon(kind, color=None):
     elif kind == "search":
         p.drawEllipse(11, 11, 20, 20)
         p.drawLine(28, 28, 38, 38)
+    elif kind == "folder":
+        p.drawLine(11, 18, 18, 18)
+        p.drawLine(18, 18, 22, 14)
+        p.drawLine(22, 14, 30, 14)
+        p.drawRoundedRect(11, 18, 26, 18, 3, 3)
+    elif kind == "info":
+        p.drawEllipse(10, 10, 28, 28)
+        p.drawLine(24, 22, 24, 33)
+        p.setBrush(main)
+        p.drawEllipse(21, 15, 6, 6)
+    elif kind == "palette":
+        p.drawEllipse(11, 11, 26, 26)
+        p.setBrush(main)
+        p.drawEllipse(16, 16, 7, 7)
+        p.drawEllipse(26, 18, 6, 6)
+        p.drawEllipse(20, 26, 6, 6)
     p.end()
     return QIcon(pix)
