@@ -30,10 +30,47 @@ WIA_ERR = {
     0x80070050: "تعذّر حفظ ملف مؤقت. أعد المحاولة.",
 }
 NO_SCANNER = "لا يوجد ماسح"
+BLANK_INK_RATIO = 0.0015      # أقل من هذه النسبة من البكسلات الداكنة = صفحة فارغة
+DIM_TOLERANCE = 0.05          # انحراف الأبعاد المسموح به داخل دفعة التغذية
 
 
 def simulating():
     return SIMULATE_SCANNER or not WIA_OK
+
+
+def analyze_page(path):
+    """أبعاد الصفحة ونسبة الحبر في وسطها (للفحص دون فتح الصورة في الواجهة)."""
+    if Image is None:
+        return None
+    try:
+        with Image.open(path) as im:
+            width, height = im.size
+            im.draft("L", (640, 900))       # تسريع فك ضغط JPEG عند توفره
+            gray = im.convert("L")
+            gray.thumbnail((640, 900))
+            gw, gh = gray.size
+            if gw < 10 or gh < 10:
+                return dict(width=width, height=height, ink=0.0, blank=True)
+            # تجاهل الهوامش (ظل حافة الماسح) ونقيس الحبر في القلب فقط.
+            mx, my = int(gw * 0.08), int(gh * 0.08)
+            crop = gray.crop((mx, my, gw - mx, gh - my)) if gw > 2 * mx and gh > 2 * my else gray
+            hist = crop.histogram()
+            total = sum(hist) or 1
+            ink = sum(hist[:150]) / total
+    except Exception:
+        return None
+    return dict(width=width, height=height, ink=ink, blank=ink < BLANK_INK_RATIO)
+
+
+def page_size(path):
+    """أبعاد الصفحة بالبكسل من رأس الملف فقط (دون فك ضغط الصورة)."""
+    if Image is None:
+        return None
+    try:
+        with Image.open(path) as im:
+            return im.size
+    except Exception:
+        return None
 
 
 def hresult(e):
@@ -132,6 +169,7 @@ def probe_scanner(name):
 class ScanWorker(QThread):
     """المسح في Thread منفصل (COM يُهيَّأ داخله). كل صفحة تُحفظ PNG مؤقتًا على القرص."""
     page = pyqtSignal(str, int)        # مسار الصفحة، الدقة
+    page_issue = pyqtSignal(str, str)  # مسار الصفحة، تحذير (ورقة شاذة/ملتصقة)
     progress = pyqtSignal(str)
     done = pyqtSignal(int)             # عدد الصفحات
     failed = pyqtSignal(str)
@@ -141,6 +179,33 @@ class ScanWorker(QThread):
         self.workdir, self.dev_name, self.mode = workdir, dev_name, mode
         self.dpi, self.color, self.simulate, self.start_no = dpi, color, simulate, start_no
         self._stop_requested = False
+        self._sizes = []               # أبعاد الصفحات السابقة في الدفعة
+
+    def _inspect(self, path):
+        """مقارنة أبعاد الصفحة بالمعتاد في التغذية التلقائية (كشف السحب المزدوج)."""
+        if self.mode != "feeder":
+            return
+        size = page_size(path)
+        if not size:
+            return
+        w, h = size
+        previous = self._sizes
+        self._sizes.append((w, h))
+        if len(previous) >= 2:
+            mw = sorted(x for x, _ in previous)[len(previous) // 2]
+            mh = sorted(y for _, y in previous)[len(previous) // 2]
+            dw = abs(w - mw) / max(1, mw)
+            dh = abs(h - mh) / max(1, mh)
+            if dw > DIM_TOLERANCE or dh > DIM_TOLERANCE:
+                self.page_issue.emit(
+                    path, f"أبعاد الصفحة شاذة عن بقية الدفعة ({w}×{h} بدل {mw}×{mh}). "
+                          "تحقق من ورقة مطوية أو مقطوعة أو ملتصقة.")
+                return
+        ratio = h / w if w else 0
+        expected = 297 / 210 if h >= w else 210 / 297
+        if abs(ratio - expected) / expected > 0.08:
+            self.page_issue.emit(
+                path, "نسبة أبعاد الصفحة غير معتادة (ورقة مطوية أو مقطوعة؟).")
 
     def request_stop(self):
         """إيقاف بعد الصفحة الجارية؛ لا يمكن مقاطعة Transfer الحالي في WIA."""
@@ -174,6 +239,7 @@ class ScanWorker(QThread):
             path = self._out()
             img.save(path, "PNG", compress_level=1)
             self.page.emit(path, self.dpi)
+            self._inspect(path)
             done_pages += 1
             for _ in range(5 if self.mode == "feeder" else 1):
                 if self._stop_requested:
@@ -230,6 +296,7 @@ class ScanWorker(QThread):
                 except OSError:
                     pass
                 self.page.emit(path, self.dpi)
+                self._inspect(path)
                 n += 1
                 if not feeder:
                     break

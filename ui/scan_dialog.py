@@ -21,7 +21,7 @@ from database import db, get_setting, set_setting
 from paths import full_path
 from pdf_tools import append_pages_to_pdf, make_pdf_writer, truncate_pdf
 from repository import create_mail, get_mail
-from scanner import NO_SCANNER, ScanWorker, list_wia_devices, probe_scanner, simulating
+from scanner import NO_SCANNER, ScanWorker, analyze_page, list_wia_devices, probe_scanner, simulating
 from ui.dialogs import MailDialog, PageViewerDialog
 from ui.icons import make_nav_icon
 
@@ -29,6 +29,8 @@ from ui.icons import make_nav_icon
 class ScanDialog(QDialog):
     mail_saved = pyqtSignal(int)
     TW, TH = 110, 150
+    # ثلاث درجات فقط لحجم المصغّرات: صغير / متوسط / كبير
+    THUMB_STEPS = ((80, "صغير"), (110, "متوسط"), (200, "كبير"))
 
     def __init__(self, parent, append_mail=None, replace_mail=None):
         super().__init__(parent)
@@ -37,23 +39,30 @@ class ScanDialog(QDialog):
         title = ("إضافة صفحات إلى مراسلة" if append_mail else
                  "إعادة مسح مراسلة" if replace_mail else "مسح جديد")
         self.setWindowTitle(title + (" — وضع المحاكاة" if simulating() else ""))
-        screen = QApplication.primaryScreen()
-        if screen:
-            available = screen.availableGeometry()
-            self.resize(min(1400, int(available.width() * 0.94)),
-                        min(900, int(available.height() * 0.92)))
-        else:
-            self.resize(1250, 760)
         self.workdir = tempfile.mkdtemp(prefix="inmail_")
         self.pages, self.undo_stack, self.saves = [], [], []   # الصفحات بالترتيب، لقطات التراجع، سجل الحفظ
         self.prefill, self.worker = None, None
         self._rescan_uid = self._insert_at = None
         self._thumbs, self._icons = {}, {}
         self._pix_path, self._pix, self.zoom = None, None, None  # None = ملاءمة
-        self.thumb_w, self.thumb_h = self.TW, self.TH
+        self.thumb_w = self.THUMB_STEPS[1][0]
+        self.thumb_h = int(self.thumb_w * self.TH / self.TW)
         self._scan_mode, self._scan_count, self._stop_requested = None, 0, False
+        self._scan_warned = set()
+        self._grid_margin = None
         self.caps = dict(flatbed=True, feeder=False)
         self._build()
+        # حجم ثابت: لا تصغير ولا تكبير ولا سحب للحواف، مع احترام أصغر حجم يفرضه التصميم
+        screen = QApplication.primaryScreen()
+        if screen:
+            available = screen.availableGeometry()
+            width = min(1400, int(available.width() * 0.94))
+            height = min(900, int(available.height() * 0.92))
+        else:
+            width, height = 1250, 760
+        hint = self.minimumSizeHint()
+        self.setFixedSize(max(width, hint.width()), max(height, hint.height()))
+        self.setSizeGripEnabled(False)
         self._refresh_devices()
         self._rebuild([])
         QTimer.singleShot(0, lambda: self._rebuild([]))
@@ -91,7 +100,13 @@ class ScanDialog(QDialog):
         self.b_stop.setEnabled(False)
         self.b_stop.hide()
         self.chk_after = QCheckBox("إدراج بعد المحددة")
-        scan_group = group("المسح", [self.b_glass, self.b_feed, self.b_stop, self.chk_after])
+        self.chk_sound = QCheckBox("تنبيه صوتي")
+        self.chk_sound.setChecked(get_setting("scan_sound", "1") != "0")
+        self.chk_sound.setToolTip("صوت عند انتهاء الدفعة أو حدوث انحشار")
+        self.chk_sound.toggled.connect(
+            lambda on: set_setting("scan_sound", "1" if on else "0"))
+        scan_group = group("المسح", [self.b_glass, self.b_feed, self.b_stop,
+                                     self.chk_after, self.chk_sound])
 
         self.cmb_dev = QComboBox()
         self.cmb_dev.setMinimumWidth(170)
@@ -110,14 +125,37 @@ class ScanDialog(QDialog):
         self.b_refresh_devices = self._btn("", self._refresh_devices, icon="refresh")
         self.b_refresh_devices.setToolTip("تحديث قائمة الماسحات")
         self.thumb_slider = QSlider(Qt.Horizontal)
-        self.thumb_slider.setRange(80, 220)
-        self.thumb_slider.setValue(self.thumb_w)
-        self.thumb_slider.setFixedWidth(90)
-        self.thumb_slider.setToolTip("حجم المصغّرات (أو Ctrl + عجلة الفأرة)")
+        self.thumb_slider.setRange(0, len(self.THUMB_STEPS) - 1)
+        self.thumb_slider.setSingleStep(1)
+        self.thumb_slider.setPageStep(1)
+        self.thumb_slider.setTickPosition(QSlider.TicksBelow)
+        self.thumb_slider.setTickInterval(1)
+        self.thumb_slider.setFixedWidth(112)
+        self.thumb_slider.setValue(1)                # الوسط = متوسط
+        self._update_thumb_tip(1)
         self.thumb_slider.valueChanged.connect(self._set_thumb_size)
+        self.thumb_box = QWidget()
+        tb = QVBoxLayout(self.thumb_box)
+        tb.setContentsMargins(0, 0, 0, 0)
+        tb.setSpacing(0)
+        tb.addWidget(self.thumb_slider)
+        marks = QHBoxLayout()
+        marks.setContentsMargins(0, 0, 0, 0)
+        marks.setSpacing(0)
+        for text, align in (("صغير", Qt.AlignRight | Qt.AlignVCenter),
+                            ("متوسط", Qt.AlignHCenter | Qt.AlignVCenter),
+                            ("كبير", Qt.AlignLeft | Qt.AlignVCenter)):
+            lb = QLabel(text)
+            f = lb.font()
+            f.setPointSize(max(6, f.pointSize() - 3))
+            lb.setFont(f)
+            lb.setStyleSheet("color:#6B6A65; background:transparent;")
+            lb.setAlignment(align)
+            marks.addWidget(lb, 1)
+        tb.addLayout(marks)
         settings_group = group("الإعدادات", [self.cmb_dev, self.b_refresh_devices,
                                             self.cmb_mode, self.cmb_dpi, self.cmb_color,
-                                            QLabel("المصغّرات"), self.thumb_slider])
+                                            QLabel("المصغّرات"), self.thumb_box])
 
         self.b_rescan = self._btn("إعادة مسح", self._rescan, icon="rescan")
         rotate_r = self._btn("", lambda: self._rotate(90), icon="rotate")
@@ -135,11 +173,15 @@ class ScanDialog(QDialog):
         b_undo = self._btn("", self._undo, icon="undo")
         b_undo.setToolTip("تراجع")
         self.b_select_unsaved = self._btn("تحديد غير المحفوظ", self._select_unsaved, icon="select")
+        self.b_select_blank = self._btn("تحديد الصفحات الفارغة", self._select_blank, icon="select")
+        self.b_select_blank.setToolTip(
+            "يحدّد الصفحات البيضاء فقط دون حذفها؛ راجعها ثم اضغط حذف")
         self.b_preview = self._btn("المعاينة", lambda: self._set_preview_open(self.b_preview.isChecked()), icon="eye")
         self.b_preview.setCheckable(True)
         self.b_preview.setChecked(False)
         self.tools = [rotate_r, rotate_l, rotate_180, shift_r, shift_l,
-                      b_delete, b_undo, self.b_select_unsaved, self.b_preview]
+                      b_delete, b_undo, self.b_select_unsaved, self.b_select_blank,
+                      self.b_preview]
         edit_group = group("التعديل", [self.b_rescan, *self.tools])
 
         r1 = QHBoxLayout()
@@ -271,9 +313,9 @@ class ScanDialog(QDialog):
         self.b_feed.setEnabled(self.caps["feeder"] and not running)
         self.b_rescan.setEnabled(self.caps["flatbed"] and not running)
         self.b_feed.setToolTip("" if self.caps["feeder"] else "هذا الماسح لا يدعم التغذية التلقائية")
-        for widget in [self.chk_after, self.cmb_dev, self.b_refresh_devices,
+        for widget in [self.chk_after, self.chk_sound, self.cmb_dev, self.b_refresh_devices,
                        self.cmb_mode, self.cmb_dpi, self.cmb_color,
-                       self.thumb_slider, *self.tools, self.b_save]:
+                       self.thumb_box, *self.tools, self.b_save]:
             widget.setEnabled(not running)
         self.b_stop.setVisible(running and self._scan_mode == "feeder")
         self.b_stop.setEnabled(running and self._scan_mode == "feeder"
@@ -304,9 +346,11 @@ class ScanDialog(QDialog):
         self._insert_at = sel[-1] + 1 if (self.chk_after.isChecked() and sel and not rescan_uid) else None
         self._rescan_uid = rescan_uid
         self._scan_mode, self._scan_count, self._stop_requested = mode, 0, False
+        self._scan_warned = set()
         self._busy(True)
         self.worker = ScanWorker(self.workdir, name, mode, dpi, color, simulating(), len(self.pages) + 1)
         self.worker.page.connect(self._on_page)
+        self.worker.page_issue.connect(self._on_page_issue)
         self.worker.progress.connect(self.lbl_prog.setText)
         self.worker.done.connect(self._on_done)
         self.worker.failed.connect(self._on_failed)
@@ -324,41 +368,81 @@ class ScanDialog(QDialog):
         if self._scan_mode == "feeder":
             self.lbl_prog.setText(f"صفحة {self._scan_count}...")
         p = dict(uid=uuid.uuid4().hex, path=path, rot=0, dpi=dpi, saved=None,
-                 split_after=False)
-        sel = self._sel_uids()
-        at = len(self.pages)
+                 split_after=False, blank=None, warning="")
+        keep = self._sel_uids()
+        replace = False
         if self._rescan_uid:
             idx = [i for i, q in enumerate(self.pages) if q["uid"] == self._rescan_uid]
             if idx:
                 at = idx[0]
                 self.pages[at] = p
+                replace = True
             else:
+                at = len(self.pages)
                 self.pages.append(p)
             self._rescan_uid = None
         else:
+            at = len(self.pages)
             if self._insert_at is not None:
                 at = self._insert_at
                 self._insert_at += 1
             self.pages.insert(at, p)
-        self._rebuild(sel)
+        self._insert_page_item(at, keep, replace=replace)   # إضافة الصفحة فقط دون إعادة بناء الشبكة
         self.grid.scrollToItem(self.grid.item(at))
+
+    def _on_page_issue(self, path, message):
+        """تحذير السحب المزدوج أو الورقة الشاذة: علامة على الصفحة دون إيقاف المسح."""
+        for i, p in enumerate(self.pages):
+            if p["path"] == path:
+                p["warning"] = message
+                self._scan_warned.add(p["uid"])
+                if i < self.grid.count() and self.grid.item(i).data(Qt.UserRole) == p["uid"]:
+                    self._refresh_page_item(i)
+                break
 
     def _on_done(self, n):
         self.worker.wait()
         mode, stopped = self._scan_mode, self._stop_requested
         self._scan_mode = None
         self._busy(False)
-        self.lbl_prog.setText(f"توقف المسح بعد {n} صفحة" if stopped
-                              else f"تم مسح {n} صفحة")
+        warnings = len(self._scan_warned)
+        text = (f"توقف المسح بعد {n} صفحة" if stopped else f"تم مسح {n} صفحة")
+        if warnings:
+            text += f" · تحذير على {warnings} صفحة"
+        self.lbl_prog.setText(text)
         if mode == "feeder":
-            QApplication.beep()          # صوت قصير عند انتهاء الدفعة
+            self._alert()                # صوت قصير عند انتهاء الدفعة
 
     def _on_failed(self, msg):
         self.worker.wait()
         self._scan_mode = None
         self._busy(False)
         self.lbl_prog.setText("")
+        self._alert(urgent=True)         # تنبيه صوتي عند الانحشار أو الخطأ
         QMessageBox.warning(self, "المسح", msg)
+
+    def _alert(self, urgent=False):
+        """نغمة عند انتهاء الدفعة، ونغمة متكررة أوضح عند الانحشار/الخطأ."""
+        if not self.chk_sound.isChecked():
+            return
+        if urgent:
+            try:
+                import winsound
+                winsound.MessageBeep(winsound.MB_ICONHAND)
+                winsound.Beep(880, 160)
+                winsound.Beep(660, 220)
+                return
+            except Exception:
+                pass
+            QApplication.beep()
+            QTimer.singleShot(220, QApplication.beep)
+            QTimer.singleShot(440, QApplication.beep)
+            return
+        try:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        except Exception:
+            QApplication.beep()
 
     def _rescan(self):
         sel = [p for p in self._sel_pages() if not p["saved"]]
@@ -394,6 +478,44 @@ class ScanDialog(QDialog):
     def _select_unsaved(self):
         for i, p in enumerate(self.pages):
             self.grid.item(i).setSelected(not p["saved"])
+
+    def _select_blank(self):
+        """يحدّد الصفحات الفارغة غير المحفوظة لمراجعتها، ثم تُحذف بنقرة واحدة."""
+        unsaved = [(i, p) for i, p in enumerate(self.pages) if not p["saved"]]
+        if not unsaved:
+            QMessageBox.information(self, "الصفحات الفارغة",
+                                    "لا توجد صفحات غير محفوظة للفحص.")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            for _i, p in unsaved:
+                if p.get("blank") is None:
+                    m = analyze_page(p["path"])
+                    p["blank"] = bool(m and m["blank"])
+                    p["ink"] = m["ink"] if m else 0.0
+        finally:
+            QApplication.restoreOverrideCursor()
+        targets = {i for i, p in unsaved if p.get("blank")}
+        if not targets:
+            QMessageBox.information(
+                self, "الصفحات الفارغة",
+                "لم تُعثر على صفحات فارغة في الصفحات غير المحفوظة.")
+            return
+        self.grid.blockSignals(True)
+        try:
+            for i in range(len(self.pages)):
+                it = self.grid.item(i)
+                if it is not None:
+                    it.setSelected(i in targets)
+            for i in targets:
+                self._refresh_page_item(i)
+        finally:
+            self.grid.blockSignals(False)
+        self._on_sel()
+        first = min(targets)
+        self.grid.scrollToItem(self.grid.item(first))
+        self.lbl_prog.setText(
+            f"حُدّدت {len(targets)} صفحة فارغة — راجعها ثم اضغط حذف.")
 
     # ── مجموعات التقسيم ──────────────────────────────────────────────────────
     def _group_ids(self):
@@ -494,25 +616,47 @@ class ScanDialog(QDialog):
         else:
             self._splitter.setSizes([1200, 0])
 
-    def _set_thumb_size(self, width):
-        self.thumb_w = int(width)
+    def _update_thumb_tip(self, index):
+        index = max(0, min(len(self.THUMB_STEPS) - 1, int(index)))
+        name = self.THUMB_STEPS[index][1]
+        self.thumb_slider.setToolTip(
+            f"حجم المصغّرات: {name} ({index + 1}/3) — أو Ctrl + عجلة الفأرة")
+
+    def _set_thumb_size(self, index):
+        index = max(0, min(len(self.THUMB_STEPS) - 1, int(index)))
+        width = self.THUMB_STEPS[index][0]
+        self.thumb_w = width
         self.thumb_h = int(width * self.TH / self.TW)
+        self._update_thumb_tip(index)
         self._icons.clear()
         self.grid.setIconSize(QSize(self.thumb_w, self.thumb_h))
         self.grid.setGridSize(QSize(self.thumb_w + 26, self.thumb_h + 30))
+        self._grid_margin = None            # المقاس تغيّر: أعِد حساب التوسيط
         self._rebuild(self._sel_uids())
+        self._center_grid()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._center_grid)
 
     def eventFilter(self, obj, event):
         if obj is self.grid.viewport() and event.type() == QEvent.Resize:
-            QTimer.singleShot(0, lambda: self._rebuild(self._sel_uids())
-                              if self.grid.count() != len(self.pages) + self._placeholder_count()
-                              else None)
+            QTimer.singleShot(0, self._sync_grid_layout)
         if (obj is self.grid.viewport() and event.type() == QEvent.Wheel
                 and event.modifiers() & Qt.ControlModifier):
-            step = 10 if event.angleDelta().y() > 0 else -10
+            step = 1 if event.angleDelta().y() > 0 else -1
             self.thumb_slider.setValue(self.thumb_slider.value() + step)
             return True
         return super().eventFilter(obj, event)
+
+    def _sync_grid_layout(self):
+        """مزامنة واحدة بعد أي تغيّر في المقاس: الشريط، الأماكن الشاغرة، التوسيط."""
+        if not hasattr(self, "grid"):
+            return
+        self._update_scroll_policy()
+        if self.grid.count() != len(self.pages) + self._placeholder_count():
+            self._rebuild(self._sel_uids())
+        self._center_grid()
 
     def _rotate(self, deg):
         sel = [p for p in self._sel_pages() if not p["saved"]]
@@ -568,8 +712,8 @@ class ScanDialog(QDialog):
                     "#E3F2FD", "#F3E8FD", "#E0F2F1", "#FFF3E0"]
 
     def _icon(self, p, group=0):
-        key = (p["uid"], p["rot"], p["saved"], p.get("split_after"),
-               group, self.thumb_w, self.thumb_h)
+        key = (p["uid"], p["rot"], p["saved"], p.get("split_after"), group,
+               self.thumb_w, self.thumb_h, bool(p.get("blank")), p.get("warning", ""))
         if key in self._icons:
             return self._icons[key]
         img = self._base(p["path"])
@@ -588,11 +732,122 @@ class ScanDialog(QDialog):
             qp.fillRect(r, QColor("#0F6E56"))
             qp.setPen(QColor("#FFFFFF"))
             qp.drawText(r, Qt.AlignCenter, f"✓ {p['saved']}")
+        if p.get("blank"):
+            r = QRect(0, self.thumb_h - 20, self.thumb_w, 20)
+            qp.fillRect(r, QColor(245, 199, 106, 235))
+            qp.setPen(QColor("#4A3000"))
+            qp.drawText(r, Qt.AlignCenter, "فارغة")
         qp.setPen(QColor("#D3D1C7"))
         qp.drawRect(0, 0, self.thumb_w - 1, self.thumb_h - 1)
+        if p.get("warning"):
+            qp.fillRect(0, 0, self.thumb_w, 3, QColor("#B45309"))
+            qp.fillRect(0, self.thumb_h - 3, self.thumb_w, 3, QColor("#B45309"))
+            qp.fillRect(0, 0, 3, self.thumb_h, QColor("#B45309"))
+            qp.fillRect(self.thumb_w - 3, 0, 3, self.thumb_h, QColor("#B45309"))
+            badge = QRect(self.thumb_w - 24, 5, 18, 18)
+            qp.setPen(Qt.NoPen)
+            qp.setBrush(QColor("#B45309"))
+            qp.drawEllipse(badge)
+            qp.setPen(QColor("#FFFFFF"))
+            f = QFont(self.grid.font())
+            f.setBold(True)
+            f.setPointSize(max(9, f.pointSize()))
+            qp.setFont(f)
+            qp.drawText(badge, Qt.AlignCenter, "!")
         qp.end()
         self._icons[key] = pm
         return pm
+
+    @staticmethod
+    def _page_tooltip(p):
+        tips = []
+        if p.get("warning"):
+            tips.append("⚠ " + p["warning"])
+        if p.get("blank"):
+            tips.append("صفحة فارغة (بيضاء)")
+        return "\n".join(tips)
+
+    def _grid_metrics(self):
+        """أعمدة/صفوف مستقرة لا تتغيّر عند ظهور شريط التمرير أو اختفائه.
+
+        يُحجز عرض شريط التمرير مرّتين دائمًا (مرة لأنه قد يظهر، ومرة لأن Qt
+        يلتفّ إذا كان العرض مساويًا تمامًا لمجموع الأعمدة) حتى لا يؤدّي
+        ظهور الشريط واختفاؤه إلى تغيير عدد الأعمدة ثم عدد أماكن + ثم عودته.
+        """
+        g = self.grid
+        cell_w = max(1, g.gridSize().width())
+        cell_h = max(1, g.gridSize().height())
+        frame = g.frameWidth()
+        sb_w = g.verticalScrollBar().sizeHint().width()
+        inner_w = max(0, g.width() - 2 * frame)
+        inner_h = max(0, g.height() - 2 * frame)
+        cols = max(1, (inner_w - 2 * sb_w - 1) // cell_w) if inner_w else 1
+        rows = max(1, (inner_h - 1) // cell_h) if inner_h else 1
+        return cell_w, cell_h, cols, rows
+
+    def _update_scroll_policy(self):
+        """إظهار/إخفاء شريط التمرير مسبقًا حتى لا يظهر ويختفي بالتناوب.
+
+        القرار يعتمد على الأماكن المحسوبة من مقاس الشبكة فقط، وليس على
+        وجود الشريط نفسه، لذلك لا توجد حلقة ارتداد بين الاثنين.
+        """
+        _, _, cols, rows = self._grid_metrics()
+        total = len(self.pages) + self._placeholder_count()
+        need = total > cols * rows
+        policy = Qt.ScrollBarAlwaysOn if need else Qt.ScrollBarAlwaysOff
+        if self.grid.verticalScrollBarPolicy() != policy:
+            self.grid.setVerticalScrollBarPolicy(policy)
+
+    def _center_grid(self):
+        """توسيط صفوف المصغّرات أفقيًا داخل الشبكة بدل الالتصاق بجهة البداية."""
+        g = self.grid
+        cell_w, _, cols, _ = self._grid_metrics()
+        inner = g.width() - 2 * g.frameWidth()
+        if inner <= 0:
+            return
+        block = cols * cell_w
+        scroll = g.verticalScrollBar()
+        policy = g.verticalScrollBarPolicy()
+        if policy == Qt.ScrollBarAlwaysOn:
+            scroll_w = scroll.sizeHint().width()
+        elif policy == Qt.ScrollBarAlwaysOff:
+            scroll_w = 0
+        else:
+            scroll_w = scroll.sizeHint().width() if scroll.isVisible() else 0
+        leftover = inner - block
+        # توسيط بصري للكتلة بين الحافة اليمنى وشريط التمرير الأيسر، مع ترك
+        # بكسل واحد على الأقل حتى لا يلفّ Qt العمود الأخير إلى سطر جديد.
+        margin = max(0, (leftover - scroll_w) // 2)
+        margin = min(margin, max(0, leftover - scroll_w - 1))
+        if margin == self._grid_margin:
+            return
+        self._grid_margin = margin
+        g.setViewportMargins(0, 0, margin, 0)
+
+    def _make_page_item(self, i, p):
+        label_font = QFont(self.grid.font())
+        label_font.setPointSize(9)
+        it = QListWidgetItem(QIcon(self._icon(p)), self._label(i, p))
+        it.setData(Qt.UserRole, p["uid"])
+        it.setFont(label_font)
+        it.setTextAlignment(Qt.AlignHCenter | Qt.AlignVCenter)  # توسيط الرقم تحت المصغّرة
+        tip = self._page_tooltip(p)
+        if tip:
+            it.setToolTip(tip)
+        if p["saved"]:
+            it.setFlags(Qt.ItemIsEnabled)           # لا تحديد ولا سحب للمحفوظ
+        return it
+
+    def _refresh_page_item(self, i):
+        if not (0 <= i < len(self.pages)):
+            return
+        it = self.grid.item(i)
+        p = self.pages[i]
+        if it is None or it.data(Qt.UserRole) != p["uid"]:
+            return
+        it.setIcon(QIcon(self._icon(p)))
+        it.setText(self._label(i, p))
+        it.setToolTip(self._page_tooltip(p))
 
     def _label(self, i, p):
         return f"{i + 1}" + (f"  ✓ {p['saved']}" if p["saved"] else "")
@@ -619,11 +874,7 @@ class ScanDialog(QDialog):
         return pm
 
     def _placeholder_count(self):
-        cell_w = max(1, self.grid.gridSize().width())
-        cell_h = max(1, self.grid.gridSize().height())
-        viewport = self.grid.viewport().size()
-        cols = max(1, viewport.width() // cell_w) if viewport.width() else 6
-        rows = max(1, viewport.height() // cell_h) if viewport.height() else 3
+        _, _, cols, rows = self._grid_metrics()
         capacity = cols * rows
         if len(self.pages) < capacity:
             # مجموع الصفحات والأماكن الشاغرة ثابت بقدر المساحة الظاهرة
@@ -631,27 +882,57 @@ class ScanDialog(QDialog):
         # بعد امتلاء المساحة الظاهرة: أكمل الصف الحالي فقط لمكان +
         return (cols - (len(self.pages) % cols)) % cols or cols
 
-    def _rebuild(self, select=()):
-        self.grid.blockSignals(True)
-        self.grid.clear()
+    def _refresh_placeholders(self):
+        """يضبط عدد أماكن + في نهاية الشبكة فقط (دون لمس مصغّرات الصفحات)."""
+        desired = self._placeholder_count()
+        current = 0
+        i = self.grid.count() - 1
+        while i >= 0 and self.grid.item(i).data(Qt.UserRole) is None:
+            current += 1
+            i -= 1
         label_font = QFont(self.grid.font())
         label_font.setPointSize(9)
-        for i, p in enumerate(self.pages):
-            it = QListWidgetItem(QIcon(self._icon(p)), self._label(i, p))
-            it.setData(Qt.UserRole, p["uid"])
-            it.setFont(label_font)
-            it.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-            if p["saved"]:
-                it.setFlags(Qt.ItemIsEnabled)           # لا تحديد ولا سحب للمحفوظ
-            self.grid.addItem(it)
-            if p["uid"] in select:
-                it.setSelected(True)
-        for j in range(self._placeholder_count()):
-            it = QListWidgetItem(QIcon(self._empty_icon(j == 0)), "")
+        while current > desired:                       # إزالة الفائض من النهاية
+            self.grid.takeItem(self.grid.count() - 1)
+            current -= 1
+        while current < desired:                       # إضافة الناقص فقط
+            it = QListWidgetItem(QIcon(self._empty_icon(current == 0)), "")
             it.setData(Qt.UserRole, None)
             it.setFont(label_font)
             it.setFlags(Qt.ItemIsEnabled)               # مكان شاغر: لا تحديد ولا سحب
             self.grid.addItem(it)
+            current += 1
+        self._update_scroll_policy()
+
+    def _insert_page_item(self, at, keep=(), replace=False):
+        """إدراج صفحة واحدة في الشبكة دون إعادة بناء كل المصغّرات."""
+        self.grid.blockSignals(True)
+        try:
+            if replace and at < self.grid.count():
+                self.grid.takeItem(at)
+            it = self._make_page_item(at, self.pages[at])
+            self.grid.insertItem(at, it)
+            self._relabel()
+            self._refresh_placeholders()
+            keep = set(keep)
+            for i in range(len(self.pages)):
+                item = self.grid.item(i)
+                if item is not None:
+                    item.setSelected(item.data(Qt.UserRole) in keep)
+        finally:
+            self.grid.blockSignals(False)
+        self._update_counter()
+        self._on_sel()
+
+    def _rebuild(self, select=()):
+        self.grid.blockSignals(True)
+        self.grid.clear()
+        for i, p in enumerate(self.pages):
+            it = self._make_page_item(i, p)
+            self.grid.addItem(it)
+            if p["uid"] in select:
+                it.setSelected(True)
+        self._refresh_placeholders()
         self.grid.blockSignals(False)
         self._update_counter()
         self._on_sel()

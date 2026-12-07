@@ -8,7 +8,9 @@ import shutil
 from datetime import date, datetime, timedelta
 
 from PyQt5.QtCore import QEvent, QSize, Qt
-from PyQt5.QtGui import QBrush, QColor, QImage, QKeySequence, QPixmap
+from PyQt5.QtGui import (
+    QBrush, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPixmap
+)
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog,
@@ -21,8 +23,8 @@ from deps import FITZ_OK, PIL_OK, fitz
 import paths
 from assets import LOGO_B64
 from config import (
-    APP_NAME, CATEGORIES, IMP_COLORS, MONTHS_AR, NEED_BG, PLURAL, REPLY,
-    REPLY_COLORS
+    APP_NAME, CATEGORIES, IMP_COLORS, MISSING_COL, MONTHS_AR, NEED_BG, PLURAL,
+    REPLY, REPLY_COLORS
 )
 from database import db, get_setting
 from paths import full_path, open_path, unique_rel
@@ -44,7 +46,9 @@ class MainWindow(QMainWindow):
     SENDER_COL = 3
     REPLY_COL = 6
     NOTE_COL = 7
-    COLUMN_WIDTHS = [60, 110, 115, 175, 330, 110, 185, 305]
+    COLUMN_WIDTHS = [56, 108, 112, 178, 350, 108, 178, 260]
+    # نقطة صغيرة بجانب الموضوع للاستعجال والسرية فقط (العادي بلا علامة)
+    IMPORTANCE_DOTS = {"مستعجل": "#D64545", "سري": "#2C2C2A"}
 
     def __init__(self, last_backup=""):
         super().__init__()
@@ -59,9 +63,9 @@ class MainWindow(QMainWindow):
         self._deleted_stack = []
         self._pending_note = None      # (mail_id, text) يحفظ عند الانتقال لصف آخر
         self._year_filter_ready = False
-        self._user_resized_columns = False
         self._fitting_columns = False
         self._side_panel_open = True
+        self._importance_icons = {}
         self.setWindowTitle(f"البريد الوارد — {APP_NAME}")
         self.setMinimumSize(1050, 650)
         screen = QApplication.primaryScreen()
@@ -239,6 +243,7 @@ class MainWindow(QMainWindow):
             w.currentIndexChanged.connect(self._load_table)
 
         self.table = QTableWidget()
+        self.table.setObjectName("mailGrid")
         self.table.setLayoutDirection(Qt.RightToLeft)
         self.table.setColumnCount(len(self.COLS))
         self.table.setHorizontalHeaderLabels(self.COLS)
@@ -249,11 +254,15 @@ class MainWindow(QMainWindow):
                                    | QAbstractItemView.EditKeyPressed
                                    | QAbstractItemView.SelectedClicked)
         self.table.setWordWrap(True)
+        self.table.setAlternatingRowColors(True)      # صفوف مخططة لسهولة التتبع
+        self.table.setIconSize(QSize(12, 12))
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.table.setSortingEnabled(False)   # ترتيب يدوي للتواريخ فقط
         self.table.viewport().installEventFilter(self)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setMinimumSectionSize(36)
+        self.table.verticalHeader().setMinimumSectionSize(38)
         self.table.verticalHeader().setMaximumSectionSize(150)
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         hh = ExcelFilterHeader(self.table)
@@ -268,8 +277,12 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(QHeaderView.Interactive)  # المستخدم يعدل العرض
         hh.setSortIndicatorShown(True)
         hh.setSortIndicator(-1, Qt.DescendingOrder)
-        for c, w in enumerate(self.COLUMN_WIDTHS):
-            self.table.setColumnWidth(c, w)
+        self._fitting_columns = True
+        try:
+            for c, w in enumerate(self.COLUMN_WIDTHS):
+                self.table.setColumnWidth(c, w)
+        finally:
+            self._fitting_columns = False
         self._fit_grid_columns()
         self.table.itemSelectionChanged.connect(self._on_select)
         self.table.itemChanged.connect(self._note_item_changed)
@@ -278,6 +291,14 @@ class MainWindow(QMainWindow):
             lambda index: None if index.column() == self.NOTE_COL else self._open_pdf())
         QShortcut(QKeySequence.Delete, self.table, activated=self._delete_current,
                   context=Qt.WidgetShortcut)
+        # رسالة تظهر وسط الشبكة عندما لا توجد نتائج
+        self.lbl_empty = QLabel(
+            "لا توجد مراسلات مطابقة\nجرّب تغيير السنة أو الشهر أو كلمة البحث",
+            self.table.viewport())
+        self.lbl_empty.setObjectName("gridEmpty")
+        self.lbl_empty.setAlignment(Qt.AlignCenter)
+        self.lbl_empty.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.lbl_empty.hide()
         pl.addWidget(self.table, 1)
         self.stack.addWidget(page)
 
@@ -647,37 +668,78 @@ class MainWindow(QMainWindow):
         if hasattr(self, "table") and watched is self.table.viewport() \
                 and event.type() == QEvent.Resize:
             self._fit_grid_columns()
+            self._position_empty()
         return super().eventFilter(watched, event)
 
-    def _column_resized(self, *_):
-        if not self._fitting_columns:
-            self._user_resized_columns = True
-            self.table.resizeRowsToContents()
+    def _position_empty(self):
+        if not hasattr(self, "lbl_empty"):
+            return
+        vp = self.table.viewport()
+        self.lbl_empty.setGeometry(0, 0, vp.width(), vp.height())
+
+    def _column_resized(self, index, old, new):
+        if self._fitting_columns:
+            return
+        # عند سحب عمود يدويًا: يأخذ عمود الموضوع (أو الملاحظة) الفرق
+        # حتى يبقى مجموع الأعمدة مساويًا لعرض الأب دائمًا.
+        absorb = 4 if index != 4 else self.NOTE_COL
+        target = self.table.columnWidth(absorb) - (new - old)
+        self._fitting_columns = True
+        try:
+            if target >= 60:
+                self.table.setColumnWidth(absorb, target)
+            else:                       # لا توجد مساحة كافية: أعِد العمود كما كان
+                self.table.setColumnWidth(index, old)
+        finally:
+            self._fitting_columns = False
+        self.table.resizeRowsToContents()
 
     def _fit_grid_columns(self):
-        """توزيع عرض الأعمدة داخل العرض المتاح مع wrap، حتى يعدلها المستخدم."""
+        """توزيع عرض الأعمدة ليملأ كامل عرض الجدول مع الحفاظ على نسبها."""
         if not hasattr(self, "table"):
-            return
-        if self._user_resized_columns:
-            self.table.resizeRowsToContents()
             return
         available = self.table.viewport().width()
         if available <= 0:
             return
-        total_weight = sum(self.COLUMN_WIDTHS)
-        widths = [max(42, available * w // total_weight) for w in self.COLUMN_WIDTHS]
-        # تصحيح التقريب في عمود الموضوع حتى يساوي المجموع العرض المتاح
-        widths[4] += available - sum(widths)
-        if widths[4] < 80:
-            widths[4] = 80
+        count = self.table.columnCount()
+        widths = [self.table.columnWidth(c) for c in range(count)]
+        total = sum(widths)
+        if total <= 0:
+            widths = list(self.COLUMN_WIDTHS)
+            total = sum(widths)
+        scaled = [max(48, available * w // total) for w in widths]
+        # تصحيح التقريب في عمود الموضوع حتى يساوي المجموع عرض الأب بالضبط
+        scaled[4] += available - sum(scaled)
+        if scaled[4] < 80:
+            scaled[4] = 80
         self._fitting_columns = True
         try:
-            for c, w in enumerate(widths):
+            for c, w in enumerate(scaled):
                 if self.table.columnWidth(c) != w:
                     self.table.setColumnWidth(c, w)
         finally:
             self._fitting_columns = False
         self.table.resizeRowsToContents()
+
+    def _importance_icon(self, importance):
+        """نقطة صغيرة ملوّنة أمام الموضوع للمراسلات المستعجلة أو السرية."""
+        color = self.IMPORTANCE_DOTS.get(importance)
+        if not color:
+            return None
+        if importance not in self._importance_icons:
+            pm = QPixmap(12, 12)
+            pm.fill(Qt.transparent)
+            qp = QPainter(pm)
+            qp.setRenderHint(QPainter.Antialiasing)
+            qp.setPen(Qt.NoPen)
+            qp.setBrush(QColor(color))
+            qp.drawEllipse(2, 2, 8, 8)
+            if importance == "سري":
+                qp.setBrush(QColor("#FFFFFF"))
+                qp.drawEllipse(5, 5, 2, 2)
+            qp.end()
+            self._importance_icons[importance] = QIcon(pm)
+        return self._importance_icons[importance]
 
     def _load_table(self, *_):
         self._save_pending_note()
@@ -721,14 +783,17 @@ class MainWindow(QMainWindow):
                     it.setBackground(QBrush(QColor(NEED_BG)))
                 return it
 
-            rtxt = "" if m["reply_status"] == "none" else REPLY[m["reply_status"]]
+            rtxt = "—" if m["reply_status"] == "none" else REPLY[m["reply_status"]]
             if m["reply_status"] == "need" and m["due_date"]:
                 rtxt += f" (\u200e{m['due_date']}\u200e)"
             if m["reply_status"] == "done" and m["reply_no"]:
                 rtxt += f" {m['reply_no']}"
-            missing_tip = "ملف مفقود" if missing else ""
+            missing_tip = ("⚠ ملف PDF مفقود — تحقق من مجلد الأرشيف"
+                           if missing else "")
             cells = [
-                cell(m["seq"], True, True, tooltip=missing_tip),
+                cell(f"⚠ {m['seq']}" if missing else m["seq"], True,
+                     not missing, colors=MISSING_COL if missing else None,
+                     tooltip=missing_tip),
                 cell(m["received_date"], True),
                 cell(m["ref_no"] or "—", True),
                 cell(m["sender"], tooltip=m["sender"]),
@@ -739,6 +804,23 @@ class MainWindow(QMainWindow):
                      else REPLY_COLORS[m["reply_status"]]),
                 cell(m["notes"] or "", tooltip=m["notes"] or ""),
             ]
+            # رقم الوارد: بارز دائمًا، وأحمر عند فقدان الملف
+            seq_font = QFont(cells[0].font())
+            seq_font.setBold(True)
+            cells[0].setFont(seq_font)
+            if not missing:
+                cells[0].setForeground(QBrush(QColor("#3C3489")))
+            # التواريخ بلون هادئ حتى يبقى التركيز على الموضوع
+            for c in (1, 5):
+                cells[c].setForeground(QBrush(QColor("#5F5E5A")))
+            if m["reply_status"] == "none":
+                cells[6].setForeground(QBrush(QColor("#C8C6BC")))
+            # نقطة استعجال/سرية قبل الموضوع
+            icon = self._importance_icon(m["importance"])
+            if icon is not None:
+                cells[4].setIcon(icon)
+                cells[4].setToolTip(
+                    f"{m['subject']}\nدرجة الاستعجال: {m['importance']}")
             for c, it in enumerate(cells):
                 if c == self.NOTE_COL:
                     it.setFlags(it.flags() | Qt.ItemIsEditable)
@@ -751,6 +833,10 @@ class MainWindow(QMainWindow):
         hh.setSortIndicator(sec, order)
         self._fit_grid_columns()      # wrap داخل العرض المتاح وطول الصف حسب المحتوى
         self.lbl_info.setText(f"{len(rows)} مراسلة، منها {n_need} تتطلب رد")
+        self.lbl_empty.setVisible(not rows)
+        if not rows:
+            self._position_empty()
+            self.lbl_empty.raise_()
         self.current_id = None
         for r in range(t.rowCount()):
             if t.item(r, 0).data(Qt.UserRole) == getattr(self, "_keep_id", None):

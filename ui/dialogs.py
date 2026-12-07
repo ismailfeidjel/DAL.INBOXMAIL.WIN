@@ -345,6 +345,24 @@ class MailDialog(QDialog):
         except (TypeError, ValueError):
             return None
 
+    def _duplicate_ref(self):
+        """مراسلة سابقة لنفس الجهة وبالرقم نفسه لمراسلة المرسل (تنبيه لا منع)."""
+        ref = self._ref_no_value()
+        sender_id = self.cmb_sender.currentData()
+        if not ref or not sender_id:
+            return None
+        exclude = self.row["id"] if self.row else -1
+        target = "".join(ref.split()).casefold()
+        with db() as c:
+            rows = c.execute(
+                "SELECT id,seq,year,subject,received_date,ref_no FROM mail "
+                "WHERE sender_id=? AND id<>? AND TRIM(COALESCE(ref_no,''))<>''",
+                (sender_id, exclude)).fetchall()
+        for r in rows:
+            if "".join((r["ref_no"] or "").split()).casefold() == target:
+                return r
+        return None
+
     def _sync(self):
         if not getattr(self, "_ready", False):      # أثناء بناء النموذج
             return
@@ -378,6 +396,15 @@ class MailDialog(QDialog):
             return
         if rd and rd > self.dt_recv.date().toString("yyyy-MM-dd") and QMessageBox.question(
                 self, "تنبيه", "تاريخ المراسلة بعد تاريخ الاستلام، هل أنت متأكد؟",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        dup = self._duplicate_ref()
+        if dup and QMessageBox.question(
+                self, "مراسلة مكررة",
+                f"يوجد للجهة نفسها مراسلة سابقة بنفس رقم مراسلة المرسل: {dup['ref_no']}\n"
+                f"الوارد {dup['seq']}/{dup['year']} — بتاريخ {dup['received_date']}\n"
+                f"الموضوع: {dup['subject'] or '—'}\n\n"
+                "هل تريد حفظ هذه المراسلة رغم ذلك؟",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         self.accept()
