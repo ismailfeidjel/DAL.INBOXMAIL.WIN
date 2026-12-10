@@ -482,6 +482,6 @@ def pending_ocr(limit=20):
     """مراسلات بلا نص OCR بعد (جديدة أو قديمة)، الأحدث أولًا."""
     with db() as c:
         return c.execute(
-            f"""SELECT id, rel_path FROM mail
-                WHERE {ACTIVE_MAIL_SQL} AND COALESCE(ocr_status,'') IN ('','pending')
-                ORDER BY id DESC LIMIT ?""", (limit,)).fetchall()
+            f"""SELECT m.id, m.rel_path FROM mail m
+                WHERE {ACTIVE_MAIL_SQL} AND COALESCE(m.ocr_status,'') IN ('','pending')
+                ORDER BY m.id DESC LIMIT ?""", (limit,)).fetchall()
