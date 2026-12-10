@@ -298,6 +298,7 @@ class ExcelFilterHeader(QHeaderView):
         self.filter_columns = set()
         self.active_filters = set()
         self.sortable_columns = set()
+        self.centered_columns = set()
         self.setSectionsClickable(True)
         self.setHighlightSections(False)
         # AlignLeft تعني جهة البداية، وهي اليمين في الواجهة العربية RTL
@@ -323,9 +324,9 @@ class ExcelFilterHeader(QHeaderView):
         painter.setClipping(False)
         painter.setPen(QColor("#5F5E5A"))
         painter.setFont(self.font())
-        painter.drawText(text_rect,
-                         Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap,
-                         str(label))
+        alignment = (Qt.AlignCenter if logical_index in self.centered_columns
+                     else Qt.AlignLeft | Qt.AlignVCenter)
+        painter.drawText(text_rect, alignment | Qt.TextWordWrap, str(label))
         if self.sortIndicatorSection() == logical_index:
             cx = rect.x() + rect.width() - 7
             cy = rect.center().y()

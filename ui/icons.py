@@ -5,6 +5,10 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPixmap
 
+import base64
+
+from assets import APP_ICON_B64
+
 
 def make_nav_icon(kind, color=None):
     """أيقونة بسيطة ملوّنة مرسومة برمجيًا حتى لا تعتمد على خط رموز."""
@@ -151,3 +155,10 @@ def make_nav_icon(kind, color=None):
         p.drawEllipse(20, 26, 6, 6)
     p.end()
     return QIcon(pix)
+
+
+def make_app_icon():
+    """أيقونة البرنامج ونوافذه، مضمّنة حتى لا تعتمد على ملف خارجي."""
+    pixmap = QPixmap()
+    pixmap.loadFromData(base64.b64decode(APP_ICON_B64))
+    return QIcon(pixmap)

@@ -640,11 +640,11 @@ class SettingsPage(QWidget):
         self._nav_group.setExclusive(True)
         sections = [
             ("general", "عام", "settings", "#534AB7"),
-            ("archive", "الأرشيف والنسخ", "folder", "#0F766E"),
-            ("scan", "المسح الضوئي", "scan", "#2563EB"),
-            ("security", "الأمان", "lock", "#B45309"),
-            ("look", "المظهر", "palette", "#7C3AED"),
-            ("about", "حول البرنامج", "info", "#64748B"),
+            ("archive", "الأرشيف والنسخ", "folder", "#534AB7"),
+            ("scan", "المسح الضوئي", "scan", "#534AB7"),
+            ("security", "الأمان", "lock", "#534AB7"),
+            ("look", "المظهر", "palette", "#534AB7"),
+            ("about", "حول البرنامج", "info", "#534AB7"),
         ]
         for key, text, icon, color in sections:
             button = QPushButton(text)

@@ -15,6 +15,7 @@ from config import SEED_SAMPLE
 from database import init_db, weekly_backup
 from paths import choose_root, setup_paths
 from sample_data import seed_sample
+from ui.icons import make_app_icon
 from ui.main_window import MainWindow
 
 
@@ -59,9 +60,17 @@ def _acquire_single_instance(app):
 
 
 def main():
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "DAL.INBOXMAIL.WIN")
+        except Exception:
+            pass
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv)
+    app.setWindowIcon(make_app_icon())
     app.setLayoutDirection(Qt.RightToLeft)
     QLocale.setDefault(QLocale(QLocale.Arabic, QLocale.Algeria))
     font = app.font()

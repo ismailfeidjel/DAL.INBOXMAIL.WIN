@@ -800,3 +800,45 @@ class PdfReaderDialog(QDialog):
         except Exception:
             pass
         super().closeEvent(event)
+
+def print_pdf_file(parent, path, title=""):
+    """طباعة سريعة لملف PDF دون فتح القارئ."""
+    doc = fitz.open(path)
+    try:
+        printer = QPrinter(QPrinter.HighResolution)
+        printer.setDocName(title or os.path.basename(path))
+        printer.setFromTo(1, len(doc))
+        dialog = QPrintDialog(printer, parent)
+        dialog.setWindowTitle("طباعة سريعة")
+        if dialog.exec_() != QDialog.Accepted:
+            return False
+        first = min(len(doc), max(1, printer.fromPage() or 1))
+        last = min(len(doc), max(first, printer.toPage() or len(doc)))
+        painter = QPainter()
+        if not painter.begin(printer):
+            QMessageBox.warning(parent, "تعذّرت الطباعة",
+                                "لم تستجب الطابعة لبدء الطباعة.")
+            return False
+        try:
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            dpi = min(300, max(150, printer.resolution()))
+            for index in range(first - 1, last):
+                if index > first - 1:
+                    printer.newPage()
+                page = doc.load_page(index)
+                pix = page.get_pixmap(
+                    matrix=fitz.Matrix(dpi / 72, dpi / 72), alpha=False)
+                pixmap = QPixmap.fromImage(QImage.fromData(pix.tobytes("png")))
+                target = QRectF(printer.pageRect(QPrinter.DevicePixel))
+                scaled = pixmap.size()
+                scaled.scale(target.size().toSize(), Qt.KeepAspectRatio)
+                x = target.x() + (target.width() - scaled.width()) / 2
+                y = target.y() + (target.height() - scaled.height()) / 2
+                painter.drawPixmap(
+                    QRectF(x, y, scaled.width(), scaled.height()),
+                    pixmap, QRectF(pixmap.rect()))
+        finally:
+            painter.end()
+        return True
+    finally:
+        doc.close()

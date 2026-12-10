@@ -39,9 +39,9 @@ from repository import (
 )
 from security import check_password, set_password
 from ui.dialogs import DailyWelcomeDialog, MailDialog
-from ui.icons import make_nav_icon
+from ui.icons import make_app_icon, make_nav_icon
 from ui.pages import DeptsPage, SendersPage, SettingsPage, StatsPage, TrashPage
-from ui.pdf_reader import PdfReaderDialog
+from ui.pdf_reader import PdfReaderDialog, print_pdf_file
 from ui.scan_dialog import ScanDialog
 from ui.styles import STYLE
 from ui.widgets import (
@@ -84,6 +84,7 @@ class MainWindow(QMainWindow):
         self._pdf_readers = set()
         self.setAcceptDrops(True)
         self.setWindowTitle(f"البريد الوارد — {APP_NAME}")
+        self.setWindowIcon(make_app_icon())
         self.setMinimumSize(1050, 650)
         screen = QApplication.primaryScreen()
         if screen:
@@ -355,6 +356,7 @@ class MainWindow(QMainWindow):
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         hh = ExcelFilterHeader(self.table)
         hh.filter_columns = {self.SENDER_COL, self.REPLY_COL}
+        hh.centered_columns = {0, self.SENDER_COL, self.REPLY_COL}
         hh.sortable_columns = {1, 5}
         hh.filter_clicked.connect(self._open_header_filter)
         hh.clear_sort_requested.connect(self._clear_sort)
@@ -470,7 +472,17 @@ class MainWindow(QMainWindow):
         details_scroll.setWidgetResizable(True)
         details_widget = QWidget()
         details_widget.setLayoutDirection(Qt.RightToLeft)
-        form = QFormLayout(details_widget)
+        details_layout = QVBoxLayout(details_widget)
+        details_layout.setContentsMargins(0, 0, 0, 0)
+        details_layout.setSpacing(0)
+        details_print_row = QHBoxLayout()
+        details_print_row.setContentsMargins(10, 8, 10, 0)
+        details_print_row.addStretch()
+        self.b_print_details = self._make_quick_print_button()
+        details_print_row.addWidget(self.b_print_details)
+        details_layout.addLayout(details_print_row)
+        form_widget = QWidget()
+        form = QFormLayout(form_widget)
         form.setLabelAlignment(Qt.AlignLeft | Qt.AlignTop)
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
@@ -510,6 +522,7 @@ class MainWindow(QMainWindow):
             k.setAlignment(Qt.AlignLeft | Qt.AlignTop)
             form.addRow(k, v)
             self.dv[key] = v
+        details_layout.addWidget(form_widget)
         details_scroll.setWidget(details_widget)
         self.side_tabs.addTab(details_scroll, "التفاصيل")
 
@@ -524,7 +537,13 @@ class MainWindow(QMainWindow):
         pv.addWidget(self.d_preview, 1)
         self.lbl_pages_text = QLabel("عدد الصفحات: —")
         self.lbl_pages_text.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        pv.addWidget(self.lbl_pages_text)
+        preview_bottom = QHBoxLayout()
+        preview_bottom.setContentsMargins(0, 0, 0, 0)
+        preview_bottom.addWidget(self.lbl_pages_text)
+        preview_bottom.addStretch()
+        self.b_print_preview = self._make_quick_print_button()
+        preview_bottom.addWidget(self.b_print_preview)
+        pv.addLayout(preview_bottom)
         self.side_tabs.addTab(preview_widget, "المعاينة")
 
         dl.addWidget(self.side_tabs, 1)
@@ -1377,9 +1396,7 @@ class MainWindow(QMainWindow):
                 cell(m["sender"], tooltip=m["sender"]),
                 cell(m["subject"], tooltip=m["subject"]),
                 cell(m["ref_date"] or "—", True),
-                cell(rtxt, True,
-                     colors=None if m["reply_status"] == "none"
-                     else REPLY_COLORS[m["reply_status"]]),
+                cell(rtxt, True),   # عمود الرد يأخذ لون السطر نفسه
                 cell(m["notes"] or "", tooltip=m["notes"] or ""),
             ]
             # رقم الوارد: بارز دائمًا، وأحمر عند فقدان الملف
@@ -1388,11 +1405,11 @@ class MainWindow(QMainWindow):
             cells[0].setFont(seq_font)
             if not missing:
                 cells[0].setForeground(QBrush(QColor("#3C3489")))
+            for c in (0, self.SENDER_COL, self.REPLY_COL):
+                cells[c].setTextAlignment(Qt.AlignCenter)
             # التواريخ بلون هادئ حتى يبقى التركيز على الموضوع
             for c in (1, 5):
                 cells[c].setForeground(QBrush(QColor("#5F5E5A")))
-            if m["reply_status"] == "none":
-                cells[6].setForeground(QBrush(QColor("#C8C6BC")))
             # نقطة استعجال/سرية قبل الموضوع
             icon = self._importance_icon(m["importance"])
             if icon is not None:
@@ -1487,7 +1504,8 @@ class MainWindow(QMainWindow):
 
     def _set_detail(self, m):
         has = m is not None
-        for b in (self.b_open, self.b_edit, self.b_del):
+        for b in (self.b_open, self.b_edit, self.b_del,
+                  self.b_print_details, self.b_print_preview):
             b.setEnabled(has)
         self._update_preview(m)
         if not has:
@@ -1649,6 +1667,39 @@ class MainWindow(QMainWindow):
                 self.trash_page.refresh()
                 self.show_toast("تم التراجع عن الحذف.")
                 return
+
+    def _make_quick_print_button(self):
+        button = QPushButton()
+        button.setIcon(make_nav_icon("print"))
+        button.setIconSize(QSize(20, 20))
+        button.setObjectName("iconBtn")
+        button.setFixedSize(28, 28)
+        button.setToolTip("طباعة سريعة")
+        button.setEnabled(False)
+        button.clicked.connect(self._quick_print)
+        return button
+
+    def _quick_print(self):
+        if not self.current_id:
+            return
+        m = get_mail(self.current_id)
+        if not m:
+            return
+        if m["importance"] == "سري" and not self._require_unlock():
+            return
+        path = full_path(m["rel_path"])
+        if not os.path.exists(path):
+            QMessageBox.warning(self, "ملف مفقود",
+                                "لم يُعثر على ملف المراسلة على القرص.")
+            return
+        if not FITZ_OK:
+            QMessageBox.warning(self, "تعذّرت الطباعة",
+                                "ثبّت PyMuPDF لتفعيل الطباعة السريعة.")
+            return
+        try:
+            print_pdf_file(self, path, f"{m['seq']}/{m['year']} — {m['subject']}")
+        except Exception as e:
+            QMessageBox.warning(self, "تعذّرت الطباعة", str(e))
 
     def _open_pdf(self, *_):
         if not self.current_id:
