@@ -1080,7 +1080,8 @@ class ScanDialog(QDialog):
             return
 
         d = MailDialog(self, scan_pages=len(sel), prefill=self.prefill,
-                       thumbs=[self._icon(p) for p in sel])
+                       thumbs=[self._icon(p) for p in sel],
+                       ocr_source=sel[0]["path"] if sel else None)
         if d.exec_() != QDialog.Accepted:
             return
         order = d.thumb_order()

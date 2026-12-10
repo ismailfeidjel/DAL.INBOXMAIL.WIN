@@ -5,7 +5,7 @@
 import difflib
 from datetime import date, datetime
 
-from PyQt5.QtCore import QDate, QLocale, QSize, Qt, pyqtSignal
+from PyQt5.QtCore import QDate, QLocale, QSize, Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QIcon, QKeySequence, QPixmap, QTransform
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDateEdit, QDialog,
@@ -18,6 +18,7 @@ from PyQt5.QtWidgets import (
 from config import CATEGORIES, IMPORTANCE, REPLY
 from database import db
 from repository import add_sender, next_seq, senders_by_usage
+from ocr import extract_fields, ocr_file
 from ui.icons import make_nav_icon
 from ui.widgets import opt_date, opt_val, with_clear
 
@@ -119,16 +120,33 @@ class DeptDialog(QDialog):
                     notes=self.ed_notes.text().strip())
 
 
+class _OcrWorker(QThread):
+    done = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+
+    def run(self):
+        try:
+            self.done.emit(ocr_file(self.path))
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
 class MailDialog(QDialog):
     """نموذج بيانات المراسلة: إضافة يدوية (تجريبية) أو تعديل. يُعاد استعماله مع المسح لاحقًا."""
 
     def __init__(self, parent, row=None, scan_pages=0, prefill=None, thumbs=None,
-                 on_rescan=None):
+                 on_rescan=None, ocr_source=None):
         super().__init__(parent)
         self.row = row
         self.prefill = prefill
         self.scan_pages = scan_pages
         self.on_rescan = on_rescan
+        self.ocr_source = ocr_source
+        self._ocr_worker = None
         self.rescanned = False
         self.setWindowTitle("تعديل مراسلة" if row else
                             ("بيانات المراسلة" if scan_pages
@@ -291,7 +309,16 @@ class MailDialog(QDialog):
         f.addRow("تاريخ الاستلام", self.dt_recv)
         f.addRow("الجهة المرسلة", sw)
         f.addRow("المصلحة المعنية", self.cmb_dept)
-        f.addRow("الموضوع", self.ed_subject)
+        subject_w = QWidget()
+        subject_l = QHBoxLayout(subject_w)
+        subject_l.setContentsMargins(0, 0, 0, 0)
+        subject_l.addWidget(self.ed_subject, 1)
+        if ocr_source:
+            self.b_ocr = QPushButton("OCR")
+            self.b_ocr.setToolTip("استخراج الموضوع والرقم والتاريخ من الصفحة الأولى")
+            self.b_ocr.clicked.connect(self._run_ocr)
+            subject_l.addWidget(self.b_ocr)
+        f.addRow("الموضوع", subject_w)
         f.addRow("الأهمية", self.cmb_imp)
         f.addRow("رقم مراسلة المرسل", self.w_refno)
         f.addRow("تاريخ مراسلة المرسل", self.w_ref)
@@ -364,6 +391,37 @@ class MailDialog(QDialog):
         else:
             y = self.dt_recv.date().year()
             self.lbl_num.setText(f"{next_seq(y)} / {y}  (يُمنح تلقائيًا)")
+
+    def _run_ocr(self):
+        self.b_ocr.setEnabled(False)
+        self.b_ocr.setText("جارٍ OCR…")
+        self._ocr_worker = _OcrWorker(self.ocr_source)
+        self._ocr_worker.done.connect(self._ocr_done)
+        self._ocr_worker.failed.connect(self._ocr_failed)
+        self._ocr_worker.start()
+
+    def _ocr_done(self, text):
+        self.b_ocr.setEnabled(True)
+        self.b_ocr.setText("OCR")
+        fields = extract_fields(text)
+        if fields.get("subject"):
+            self.ed_subject.setText(fields["subject"])
+        if fields.get("ref_no") and not self.ed_refno_number.text():
+            self.ed_refno_number.setText(fields["ref_no"])
+        if fields.get("ref_date"):
+            y, m, d = fields["ref_date"].split("-")
+            self.ed_ref_year.setText(y)
+            self.ed_ref_month.setText(m)
+            self.ed_ref_day.setText(d)
+        if fields.get("importance"):
+            self.cmb_imp.setCurrentText(fields["importance"])
+        if not fields.get("subject"):
+            QMessageBox.information(self, "OCR", "لم يُعثر على سطر «الموضوع» في النص المستخرج.")
+
+    def _ocr_failed(self, message):
+        self.b_ocr.setEnabled(True)
+        self.b_ocr.setText("OCR")
+        QMessageBox.warning(self, "OCR", message)
 
     def _apply_prefill(self):
         p = self.prefill or {}

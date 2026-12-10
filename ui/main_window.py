@@ -9,7 +9,7 @@ import shutil
 import tempfile
 from datetime import date, datetime, timedelta
 
-from PyQt5.QtCore import QEvent, QSize, QTimer, Qt
+from PyQt5.QtCore import QEvent, QSize, QThread, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import (
     QBrush, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPixmap
 )
@@ -36,8 +36,10 @@ from paths import archive_disk_info, format_bytes, full_path, open_path, unique_
 from pdf_tools import IMPORT_EXTENSIONS, import_file_info, make_import_writer
 from repository import (
     create_mail, current_year_counts, due_reply_reminders, get_mail,
-    purge_expired_trash, query_mails, restore_mail, trash_mail, update_mail
+    pending_ocr, purge_expired_trash, query_mails, restore_mail,
+    set_ocr_result, trash_mail, update_mail
 )
+from ocr import ocr_available, ocr_file
 from security import check_password, set_password
 from ui.dialogs import DailyWelcomeDialog, MailDialog
 from ui.icons import make_app_icon, make_nav_icon
@@ -49,6 +51,25 @@ from ui.widgets import (
     ExcelFilterHeader, HeaderFilterPopup, SearchHighlightDelegate, sel_id,
     show_toast
 )
+
+
+class _OcrQueueWorker(QThread):
+    """يعالج المراسلات بلا نص OCR في الخلفية ويخزن النص للبحث."""
+    finished_count = pyqtSignal(int)
+
+    def run(self):
+        done = 0
+        for row in pending_ocr():
+            path = full_path(row["rel_path"])
+            if not os.path.exists(path):
+                set_ocr_result(row["id"], "", "missing")
+                continue
+            try:
+                set_ocr_result(row["id"], ocr_file(path), "done")
+                done += 1
+            except Exception:
+                set_ocr_result(row["id"], "", "failed")
+        self.finished_count.emit(done)
 
 
 class MainWindow(QMainWindow):
@@ -757,7 +778,8 @@ class MainWindow(QMainWindow):
         infos = [import_file_info(path) for path in group]
         pages = sum(info["pages"] for info in infos)
         dialog = MailDialog(self, scan_pages=pages,
-                            thumbs=self._import_thumbs(group))
+                            thumbs=self._import_thumbs(group),
+                            ocr_source=group[0])
         dialog.setWindowTitle("استيراد مراسلة")
         subject = os.path.splitext(os.path.basename(group[0]))[0]
         dialog.ed_subject.setText(subject.replace("_", " ").replace("-", " ").strip())
@@ -1559,7 +1581,17 @@ class MainWindow(QMainWindow):
         self._scan_saved_count = getattr(self, "_scan_saved_count", 0) + 1
         self._refresh_all(mail_id or self.current_id)
 
+    def _start_ocr_queue(self):
+        worker = getattr(self, "_ocr_worker", None)
+        if worker is not None and worker.isRunning():
+            return
+        if not ocr_available():
+            return
+        self._ocr_worker = _OcrQueueWorker(self)
+        self._ocr_worker.start()
+
     def _refresh_all(self, keep=None):
+        self._start_ocr_queue()
         self._keep_id = keep
         self._reload_filters()
         self._rebuild_tabs()

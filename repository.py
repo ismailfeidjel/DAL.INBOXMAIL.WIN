@@ -277,8 +277,10 @@ def query_mails(cat=None, year=None, month=None, reply=None, sender_id=None,
     terms = normalize_arabic(text).split()
     if terms:
         def matches(row):
-            haystack = normalize_arabic(" ".join(str(row[key] or "") for key in (
-                "seq", "subject", "sender", "ref_no", "notes")))
+            keys = ["seq", "subject", "sender", "ref_no", "notes"]
+            if row["importance"] != "سري":
+                keys.append("ocr_text")
+            haystack = normalize_arabic(" ".join(str(row[key] or "") for key in keys))
             return all(term in haystack for term in terms)
         rows = [row for row in rows if matches(row)]
     return rows
@@ -468,3 +470,18 @@ def due_reply_reminders(days=7, today=None):
                 WHERE {ACTIVE_MAIL_SQL} AND m.reply_status='need'
                   AND TRIM(COALESCE(m.due_date,''))<>'' AND m.due_date<=?
                 ORDER BY m.due_date, m.seq""", (limit,)).fetchall()
+
+
+def set_ocr_result(mail_id, text, status):
+    with db() as c:
+        c.execute("UPDATE mail SET ocr_text=?, ocr_status=? WHERE id=?",
+                  (text, status, mail_id))
+
+
+def pending_ocr(limit=20):
+    """مراسلات بلا نص OCR بعد (جديدة أو قديمة)، الأحدث أولًا."""
+    with db() as c:
+        return c.execute(
+            f"""SELECT id, rel_path FROM mail
+                WHERE {ACTIVE_MAIL_SQL} AND COALESCE(ocr_status,'') IN ('','pending')
+                ORDER BY id DESC LIMIT ?""", (limit,)).fetchall()

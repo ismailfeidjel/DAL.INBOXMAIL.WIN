@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS mail(
     pages INTEGER NOT NULL DEFAULT 1,
     rel_path TEXT NOT NULL, notes TEXT DEFAULT '',
     deleted_at TEXT DEFAULT '', trash_original_path TEXT DEFAULT '',
+    ocr_text TEXT DEFAULT '', ocr_status TEXT DEFAULT '',
     UNIQUE(year, seq));
 """
 # أعمدة تُضاف تلقائيًا للقواعد القديمة (Migration): (جدول، عمود، تعريف)
@@ -86,6 +87,8 @@ MIGRATIONS = [
     ("mail", "notes", "TEXT DEFAULT ''"),
     ("mail", "deleted_at", "TEXT DEFAULT ''"),
     ("mail", "trash_original_path", "TEXT DEFAULT ''"),
+    ("mail", "ocr_text", "TEXT DEFAULT ''"),
+    ("mail", "ocr_status", "TEXT DEFAULT ''"),
 ]
 
 
