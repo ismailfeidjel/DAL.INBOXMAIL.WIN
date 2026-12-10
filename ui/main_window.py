@@ -3,8 +3,10 @@
 """
 
 import base64
+import json
 import os
 import shutil
+import tempfile
 from datetime import date, datetime, timedelta
 
 from PyQt5.QtCore import QEvent, QSize, Qt
@@ -12,22 +14,25 @@ from PyQt5.QtGui import (
     QBrush, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPixmap
 )
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog,
+    QAbstractItemView, QAbstractSpinBox, QApplication, QButtonGroup, QComboBox,
+    QDialog,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea,
-    QShortcut, QSizePolicy, QStackedWidget, QTabBar, QTabWidget, QTableWidget,
-    QTableWidgetItem, QToolButton, QVBoxLayout, QWidget
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
+    QPlainTextEdit, QScrollArea, QShortcut, QSizePolicy, QStackedWidget, QTabBar,
+    QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QToolButton,
+    QVBoxLayout, QWidget
 )
 
-from deps import FITZ_OK, PIL_OK, fitz
+from deps import FITZ_OK, PIL_OK, Image, fitz
 import paths
 from assets import LOGO_B64
 from config import (
     APP_NAME, CATEGORIES, IMP_COLORS, MISSING_COL, MONTHS_AR, NEED_BG, PLURAL,
     REPLY, REPLY_COLORS
 )
-from database import db, get_setting
-from paths import full_path, open_path, unique_rel
+from database import db, get_setting, set_setting
+from paths import archive_disk_info, format_bytes, full_path, open_path, unique_rel
+from pdf_tools import IMPORT_EXTENSIONS, import_file_info, make_import_writer
 from repository import (
     create_mail, current_year_counts, get_mail, query_mails, update_mail
 )
@@ -37,7 +42,10 @@ from ui.icons import make_nav_icon
 from ui.pages import DeptsPage, SendersPage, SettingsPage, StatsPage
 from ui.scan_dialog import ScanDialog
 from ui.styles import STYLE
-from ui.widgets import ExcelFilterHeader, HeaderFilterPopup, sel_id
+from ui.widgets import (
+    ExcelFilterHeader, HeaderFilterPopup, SearchHighlightDelegate, sel_id,
+    show_toast
+)
 
 
 class MainWindow(QMainWindow):
@@ -66,6 +74,12 @@ class MainWindow(QMainWindow):
         self._fitting_columns = False
         self._side_panel_open = True
         self._importance_icons = {}
+        self._separator_rows = set()
+        self._highlight_delegate = SearchHighlightDelegate(self)
+        self._toast = None
+        self._disk_info = None
+        self._restoring_columns = False
+        self.setAcceptDrops(True)
         self.setWindowTitle(f"البريد الوارد — {APP_NAME}")
         self.setMinimumSize(1050, 650)
         screen = QApplication.primaryScreen()
@@ -87,6 +101,7 @@ class MainWindow(QMainWindow):
         self._reload_filters()
         self._rebuild_tabs()
         self._load_table()
+        self._refresh_disk_warning()
 
     # ── بناء الواجهة ─────────────────────────────────────────────────────────
     def _build_ui(self):
@@ -129,8 +144,15 @@ class MainWindow(QMainWindow):
         self.search = QLineEdit()
         self.search.setPlaceholderText("بحث برقم الوارد أو الموضوع أو الجهة")
         self.search.setFixedWidth(300)
-        self.search.textChanged.connect(self._load_table)
+        self.search.textChanged.connect(self._search_changed)
         h.addWidget(self.search)
+        b_import = QPushButton("استيراد PDF/صور")
+        b_import.setIcon(make_nav_icon("folder"))
+        b_import.setIconSize(QSize(20, 20))
+        b_import.setToolTip(
+            "استيراد ملف جاهز، أو اسحبه وأفلته، أو الصقه بـ Ctrl+V")
+        b_import.clicked.connect(self._choose_import_files)
+        h.addWidget(b_import)
         b_manual = QPushButton("إضافة يدوية (تجريبي)")
         b_manual.setIcon(make_nav_icon("add"))
         b_manual.setIconSize(QSize(20, 20))
@@ -231,11 +253,22 @@ class MainWindow(QMainWindow):
         for lbl, w in [("السنة", self.cmb_year), ("الشهر", self.cmb_month)]:
             fl.addWidget(QLabel(lbl + ":"))
             fl.addWidget(w)
+        self.b_columns = QPushButton("الأعمدة")
+        self.b_columns.setToolTip("إظهار الأعمدة وإخفاؤها؛ اسحب رأس العمود لتغيير ترتيبه")
+        self.b_columns.clicked.connect(
+            lambda: self._open_columns_menu(
+                self.b_columns.mapToGlobal(self.b_columns.rect().bottomLeft())))
+        fl.addWidget(self.b_columns)
         fl.addStretch()
         self.lbl_info = QLabel()
         self.lbl_info.setObjectName("sub")
         fl.addWidget(self.lbl_info)
         pl.addLayout(fl)
+        self.lbl_disk_warning = QLabel()
+        self.lbl_disk_warning.setObjectName("diskWarning")
+        self.lbl_disk_warning.setWordWrap(True)
+        self.lbl_disk_warning.hide()
+        pl.addWidget(self.lbl_disk_warning)
         self.cmb_month.addItem("الكل", None)
         for i, m in enumerate(MONTHS_AR):
             self.cmb_month.addItem(m, i + 1)
@@ -260,6 +293,11 @@ class MainWindow(QMainWindow):
         self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.table.setSortingEnabled(False)   # ترتيب يدوي للتواريخ فقط
+        self.table.setAcceptDrops(True)
+        self.table.viewport().setAcceptDrops(True)
+        self.table.setDragDropMode(QAbstractItemView.NoDragDrop)
+        for column in (self.SENDER_COL, 4, self.NOTE_COL):
+            self.table.setItemDelegateForColumn(column, self._highlight_delegate)
         self.table.viewport().installEventFilter(self)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setMinimumSectionSize(38)
@@ -271,10 +309,13 @@ class MainWindow(QMainWindow):
         hh.filter_clicked.connect(self._open_header_filter)
         hh.clear_sort_requested.connect(self._clear_sort)
         hh.clear_filter_requested.connect(self._clear_column_filter)
+        hh.columns_menu_requested.connect(self._open_columns_menu)
         hh.sectionClicked.connect(self._header_section_clicked)
         hh.sectionResized.connect(self._column_resized)
+        hh.sectionMoved.connect(self._column_moved)
         self.table.setHorizontalHeader(hh)
         hh.setSectionResizeMode(QHeaderView.Interactive)  # المستخدم يعدل العرض
+        hh.setSectionsMovable(True)       # سحب رأس العمود لتغيير ترتيبه
         hh.setSortIndicatorShown(True)
         hh.setSortIndicator(-1, Qt.DescendingOrder)
         self._fitting_columns = True
@@ -283,6 +324,7 @@ class MainWindow(QMainWindow):
                 self.table.setColumnWidth(c, w)
         finally:
             self._fitting_columns = False
+        self._restore_column_preferences()
         self._fit_grid_columns()
         self.table.itemSelectionChanged.connect(self._on_select)
         self.table.itemChanged.connect(self._note_item_changed)
@@ -299,6 +341,12 @@ class MainWindow(QMainWindow):
         self.lbl_empty.setAlignment(Qt.AlignCenter)
         self.lbl_empty.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.lbl_empty.hide()
+        self.lbl_drop_hint = QLabel(
+            "أفلت PDF أو الصور هنا\nلإنشاء مراسلة دون مسح", self.table.viewport())
+        self.lbl_drop_hint.setObjectName("dropHint")
+        self.lbl_drop_hint.setAlignment(Qt.AlignCenter)
+        self.lbl_drop_hint.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.lbl_drop_hint.hide()
         pl.addWidget(self.table, 1)
         self.stack.addWidget(page)
 
@@ -448,6 +496,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("F5"), self, activated=self._scan_placeholder)
         QShortcut(QKeySequence("Ctrl+Z"), self.table, activated=self._undo_delete,
                   context=Qt.WidgetShortcut)
+        QApplication.instance().installEventFilter(self)
         self._set_detail(None)
 
     def _set_side_panel_open(self, open_panel):
@@ -460,6 +509,366 @@ class MainWindow(QMainWindow):
         if hasattr(self, "side_panel"):
             on_mail_page = not str(getattr(self, "_nav_current", "cat:")).startswith("page:")
             self.side_panel.setVisible(self._side_panel_open and on_mail_page)
+
+    # ── إشعارات واستيراد ملفات جاهزة ─────────────────────────────────────────
+    def show_toast(self, text, duration=3400):
+        show_toast(self, text, duration)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        toast = getattr(self, "_toast", None)
+        if toast is not None:
+            toast.reposition()
+        self._position_empty()
+
+    def _search_changed(self, text):
+        self._highlight_delegate.set_query(text)
+        self._load_table()
+        if hasattr(self, "table"):
+            self.table.viewport().update()
+
+    @staticmethod
+    def _supported_import_files(file_paths):
+        return [path for path in file_paths
+                if os.path.isfile(path)
+                and os.path.splitext(path)[1].lower() in IMPORT_EXTENSIONS]
+
+    def _dropped_files(self, event):
+        mime = event.mimeData()
+        if not mime.hasUrls():
+            return []
+        return [url.toLocalFile() for url in mime.urls() if url.isLocalFile()]
+
+    def _set_drop_hint(self, visible):
+        if not hasattr(self, "lbl_drop_hint"):
+            return
+        self._position_empty()
+        self.lbl_drop_hint.setVisible(visible)
+        if visible:
+            self.lbl_drop_hint.raise_()
+
+    def dragEnterEvent(self, event):
+        if self._supported_import_files(self._dropped_files(event)):
+            event.acceptProposedAction()
+            self._set_drop_hint(True)
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if self._supported_import_files(self._dropped_files(event)):
+            event.acceptProposedAction()
+            self._set_drop_hint(True)
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._set_drop_hint(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        files = self._dropped_files(event)
+        self._set_drop_hint(False)
+        if self._supported_import_files(files):
+            event.acceptProposedAction()
+            self._import_files(files)
+        else:
+            event.ignore()
+
+    def _choose_import_files(self):
+        files, _filter = QFileDialog.getOpenFileNames(
+            self, "استيراد PDF أو صور", "",
+            "PDF وصور (*.pdf *.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp *.gif)")
+        if files:
+            self._import_files(files)
+
+    def _clipboard_import_files(self):
+        """ملفات PDF/صور من الحافظة، مع مجلد مؤقت إن كانت البيانات صورة أو PDF خامًا."""
+        mime = QApplication.clipboard().mimeData()
+        if mime is None:
+            return [], None
+        if mime.hasUrls():
+            files = [url.toLocalFile() for url in mime.urls() if url.isLocalFile()]
+            supported = self._supported_import_files(files)
+            if supported:
+                return supported, None
+        temp_dir = None
+        try:
+            if mime.hasImage():
+                image = mime.imageData()
+                if isinstance(image, QPixmap):
+                    image = image.toImage()
+                if isinstance(image, QImage) and not image.isNull():
+                    temp_dir = tempfile.mkdtemp(prefix="inmail_clipboard_")
+                    path = os.path.join(temp_dir, "صورة من الحافظة.png")
+                    if image.save(path, "PNG"):
+                        return [path], temp_dir
+            for fmt in ("application/pdf", "application/x-pdf"):
+                if mime.hasFormat(fmt):
+                    data = bytes(mime.data(fmt))
+                    if data.startswith(b"%PDF"):
+                        temp_dir = tempfile.mkdtemp(prefix="inmail_clipboard_")
+                        path = os.path.join(temp_dir, "مراسلة من الحافظة.pdf")
+                        with open(path, "wb") as f:
+                            f.write(data)
+                        return [path], temp_dir
+            if mime.hasText():
+                paths = []
+                for line in mime.text().splitlines():
+                    path = line.strip().strip('"').strip("'")
+                    if path:
+                        paths.append(path)
+                supported = self._supported_import_files(paths)
+                if supported:
+                    return supported, None
+        except Exception:
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        return [], None
+
+    def _paste_from_clipboard(self):
+        try:
+            files, temp_dir = self._clipboard_import_files()
+        except Exception as exc:
+            QMessageBox.warning(self, "تعذّر اللصق", str(exc))
+            return True
+        if not files:
+            self.show_toast("لا توجد صورة أو ملف PDF في الحافظة.")
+            return True
+        try:
+            self._import_files(files)
+        finally:
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+        return True
+
+    def _import_files(self, file_paths):
+        supported = self._supported_import_files(file_paths)
+        unsupported = len(file_paths) - len(supported)
+        if not supported:
+            QMessageBox.warning(
+                self, "استيراد ملف",
+                "الصيغة غير مدعومة. استعمل PDF أو صورة JPG/PNG/TIFF/WebP.")
+            return
+        # كل PDF مراسلة مستقلة، والصور المحددة معًا صفحات مراسلة واحدة.
+        groups, image_group = [], None
+        for path in supported:
+            if path.lower().endswith(".pdf"):
+                groups.append([path])
+            elif image_group is None:
+                image_group = [path]
+                groups.append(image_group)
+            else:
+                image_group.append(path)
+        imported, skipped, last_id = 0, 0, None
+        for group in groups:
+            try:
+                mail_id = self._import_group(group)
+            except Exception as exc:
+                QMessageBox.warning(self, "تعذّر الاستيراد", str(exc))
+                skipped += 1
+                continue
+            if mail_id:
+                imported += 1
+                last_id = mail_id
+            else:
+                skipped += 1
+        if imported:
+            self._refresh_all(last_id)
+            message = f"تم استيراد {imported} مراسلة بنجاح."
+            if skipped:
+                message += f" وتخطي {skipped}."
+            if unsupported:
+                message += f" وتجاهل {unsupported} ملف غير مدعوم."
+            self.show_toast(message, 4200)
+        elif unsupported:
+            self.show_toast(f"تم تجاهل {unsupported} ملف غير مدعوم.")
+
+    def _import_group(self, group):
+        infos = [import_file_info(path) for path in group]
+        pages = sum(info["pages"] for info in infos)
+        dialog = MailDialog(self, scan_pages=pages,
+                            thumbs=self._import_thumbs(group))
+        dialog.setWindowTitle("استيراد مراسلة")
+        subject = os.path.splitext(os.path.basename(group[0]))[0]
+        dialog.ed_subject.setText(subject.replace("_", " ").replace("-", " ").strip())
+        if dialog.exec_() != QDialog.Accepted:
+            return None
+        values = dialog.values()
+        writer = make_import_writer(group, values["received_date"])
+        return create_mail(values, pages, writer=writer)
+
+    def _import_thumbs(self, group, limit=12):
+        thumbs = []
+        for path in group:
+            if len(thumbs) >= limit:
+                break
+            try:
+                if path.lower().endswith(".pdf"):
+                    if not FITZ_OK:
+                        continue
+                    doc = fitz.open(path)
+                    try:
+                        for page_index in range(min(doc.page_count, limit - len(thumbs))):
+                            page = doc.load_page(page_index)
+                            zoom = 180 / max(1, page.rect.width)
+                            pix = page.get_pixmap(
+                                matrix=fitz.Matrix(zoom, zoom), alpha=False)
+                            thumbs.append(QPixmap.fromImage(
+                                QImage.fromData(pix.tobytes("png"))))
+                    finally:
+                        doc.close()
+                elif PIL_OK and Image is not None:
+                    with Image.open(path) as opened:
+                        for frame_index in range(
+                                min(int(getattr(opened, "n_frames", 1) or 1),
+                                    limit - len(thumbs))):
+                            opened.seek(frame_index)
+                            frame = opened.copy().convert("RGB")
+                            frame.thumbnail((180, 240))
+                            image = QImage(frame.tobytes(), frame.width,
+                                           frame.height, frame.width * 3,
+                                           QImage.Format_RGB888).copy()
+                            thumbs.append(QPixmap.fromImage(image))
+                            frame.close()
+                else:
+                    pixmap = QPixmap(path)
+                    if not pixmap.isNull():
+                        thumbs.append(pixmap)
+            except Exception:
+                continue
+        return thumbs
+
+    def _refresh_disk_warning(self):
+        if not hasattr(self, "lbl_disk_warning"):
+            return
+        try:
+            info = archive_disk_info()
+        except Exception:
+            self.lbl_disk_warning.hide()
+            return
+        self._disk_info = info
+        if info["level"] == "ok":
+            self.lbl_disk_warning.hide()
+            return
+        self.lbl_disk_warning.setObjectName(
+            "diskCritical" if info["level"] == "critical" else "diskWarning")
+        self.lbl_disk_warning.setText(
+            "⚠ مساحة قرص الأرشيف منخفضة: "
+            f"المتبقي {format_bytes(info['free_bytes'])} من "
+            f"{format_bytes(info['total_bytes'])} | "
+            f"حجم الأرشيف {format_bytes(info['archive_bytes'])}")
+        self.lbl_disk_warning.style().unpolish(self.lbl_disk_warning)
+        self.lbl_disk_warning.style().polish(self.lbl_disk_warning)
+        self.lbl_disk_warning.show()
+
+    # ── أعمدة الجدول: إظهار وإخفاء وترتيب محفوظ ─────────────────────────────
+    def _visible_columns(self):
+        header = self.table.horizontalHeader()
+        return [column for column in range(len(self.COLS))
+                if not header.isSectionHidden(column)]
+
+    def _save_column_preferences(self):
+        if getattr(self, "_restoring_columns", False) or not hasattr(self, "table"):
+            return
+        header = self.table.horizontalHeader()
+        data = {
+            "order": [header.logicalIndex(index) for index in range(len(self.COLS))],
+            "hidden": [column for column in range(len(self.COLS))
+                       if header.isSectionHidden(column)],
+            "widths": [self.table.columnWidth(column)
+                       for column in range(len(self.COLS))],
+        }
+        try:
+            set_setting("mail_grid_columns_v1", json.dumps(data))
+        except Exception:
+            pass
+
+    def _restore_column_preferences(self):
+        try:
+            data = json.loads(get_setting("mail_grid_columns_v1", "") or "{}")
+        except (TypeError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        header = self.table.horizontalHeader()
+        self._restoring_columns = True
+        try:
+            widths = data.get("widths")
+            if isinstance(widths, list) and len(widths) == len(self.COLS):
+                self._fitting_columns = True
+                try:
+                    for column, width in enumerate(widths):
+                        if isinstance(width, (int, float)) and width >= 40:
+                            self.table.setColumnWidth(column, int(width))
+                finally:
+                    self._fitting_columns = False
+            order = data.get("order")
+            if isinstance(order, list) and sorted(order) == list(range(len(self.COLS))):
+                for target_visual, logical in enumerate(order):
+                    current_visual = header.visualIndex(logical)
+                    if current_visual != target_visual:
+                        header.moveSection(current_visual, target_visual)
+            hidden = data.get("hidden")
+            if isinstance(hidden, list):
+                hidden = {column for column in hidden
+                          if isinstance(column, int) and 0 <= column < len(self.COLS)}
+                if len(hidden) < len(self.COLS):
+                    for column in range(len(self.COLS)):
+                        header.setSectionHidden(column, column in hidden)
+        finally:
+            self._restoring_columns = False
+
+    def _column_moved(self, *_args):
+        self._save_column_preferences()
+
+    def _open_columns_menu(self, pos):
+        header = self.table.horizontalHeader()
+        menu = QMenu(self)
+        menu.setLayoutDirection(Qt.RightToLeft)
+        for column, title in enumerate(self.COLS):
+            action = menu.addAction(title)
+            action.setCheckable(True)
+            action.setChecked(not header.isSectionHidden(column))
+            action.triggered.connect(
+                lambda checked=False, col=column:
+                self._set_column_visible(col, checked))
+        menu.addSeparator()
+        reset = menu.addAction("استعادة الأعمدة الافتراضية")
+        reset.triggered.connect(self._reset_columns)
+        menu.exec_(pos)
+
+    def _set_column_visible(self, column, visible):
+        header = self.table.horizontalHeader()
+        if not visible and len(self._visible_columns()) <= 1:
+            self.show_toast("يجب إبقاء عمود واحد ظاهرًا على الأقل.")
+            return
+        header.setSectionHidden(column, not visible)
+        self._save_column_preferences()
+        self._fit_grid_columns()
+
+    def _reset_columns(self):
+        header = self.table.horizontalHeader()
+        self._restoring_columns = True
+        try:
+            for target_visual, logical in enumerate(range(len(self.COLS))):
+                current_visual = header.visualIndex(logical)
+                if current_visual != target_visual:
+                    header.moveSection(current_visual, target_visual)
+                header.setSectionHidden(logical, False)
+            self._fitting_columns = True
+            try:
+                for column, width in enumerate(self.COLUMN_WIDTHS):
+                    self.table.setColumnWidth(column, width)
+            finally:
+                self._fitting_columns = False
+        finally:
+            self._restoring_columns = False
+        self._save_column_preferences()
+        self._fit_grid_columns()
+        self.show_toast("تمت استعادة الأعمدة الافتراضية.")
 
     # ── التبويبات والمرشحات ──────────────────────────────────────────────────
     def _rebuild_tabs(self):
@@ -668,61 +1077,115 @@ class MainWindow(QMainWindow):
 
     # ── الجدول ───────────────────────────────────────────────────────────────
     def eventFilter(self, watched, event):
-        if hasattr(self, "table") and watched is self.table.viewport() \
-                and event.type() == QEvent.Resize:
-            self._fit_grid_columns()
-            self._position_empty()
+        if (event.type() == QEvent.KeyPress and event.key() == Qt.Key_V
+                and event.modifiers() & Qt.ControlModifier
+                and not event.modifiers() & (Qt.ShiftModifier | Qt.AltModifier
+                                             | Qt.MetaModifier)
+                and not event.isAutoRepeat()
+                and QApplication.activeModalWidget() is None
+                and self.isActiveWindow()):
+            focus = QApplication.focusWidget()
+            editable = isinstance(
+                focus, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox))
+            if isinstance(focus, QComboBox) and focus.isEditable():
+                editable = True
+            if not editable:
+                self._paste_from_clipboard()
+                return True
+        if hasattr(self, "table") and watched is self.table.viewport():
+            if event.type() == QEvent.Resize:
+                self._fit_grid_columns()
+                self._position_empty()
+            elif event.type() in (QEvent.DragEnter, QEvent.DragMove):
+                if self._supported_import_files(self._dropped_files(event)):
+                    event.acceptProposedAction()
+                    self._set_drop_hint(True)
+                    return True
+                event.ignore()
+                return True
+            elif event.type() == QEvent.DragLeave:
+                self._set_drop_hint(False)
+                return True
+            elif event.type() == QEvent.Drop:
+                files = self._dropped_files(event)
+                self._set_drop_hint(False)
+                if self._supported_import_files(files):
+                    event.acceptProposedAction()
+                    self._import_files(files)
+                    return True
+                event.ignore()
+                return True
         return super().eventFilter(watched, event)
 
     def _position_empty(self):
-        if not hasattr(self, "lbl_empty"):
+        if not hasattr(self, "lbl_empty") or not hasattr(self, "table"):
             return
         vp = self.table.viewport()
         self.lbl_empty.setGeometry(0, 0, vp.width(), vp.height())
+        if hasattr(self, "lbl_drop_hint"):
+            self.lbl_drop_hint.setGeometry(
+                24, 24, max(0, vp.width() - 48), max(0, vp.height() - 48))
+
+    def _absorb_column(self, exclude=None):
+        visible = [column for column in self._visible_columns()
+                   if column != exclude]
+        if not visible:
+            return None
+        for preferred in (4, self.NOTE_COL):
+            if preferred in visible:
+                return preferred
+        return max(visible, key=self.table.columnWidth)
 
     def _column_resized(self, index, old, new):
         if self._fitting_columns:
             return
         # عند سحب عمود يدويًا: يأخذ عمود الموضوع (أو الملاحظة) الفرق
-        # حتى يبقى مجموع الأعمدة مساويًا لعرض الأب دائمًا.
-        absorb = 4 if index != 4 else self.NOTE_COL
-        target = self.table.columnWidth(absorb) - (new - old)
-        self._fitting_columns = True
-        try:
-            if target >= 60:
-                self.table.setColumnWidth(absorb, target)
-            else:                       # لا توجد مساحة كافية: أعِد العمود كما كان
-                self.table.setColumnWidth(index, old)
-        finally:
-            self._fitting_columns = False
+        # حتى يبقى مجموع الأعمدة الظاهرة مساويًا لعرض الأب دائمًا.
+        absorb = self._absorb_column(exclude=index)
+        if absorb is not None:
+            target = self.table.columnWidth(absorb) - (new - old)
+            self._fitting_columns = True
+            try:
+                if target >= 60:
+                    self.table.setColumnWidth(absorb, target)
+                else:                   # لا توجد مساحة كافية: أعِد العمود كما كان
+                    self.table.setColumnWidth(index, old)
+            finally:
+                self._fitting_columns = False
         self.table.resizeRowsToContents()
+        self._save_column_preferences()
 
     def _fit_grid_columns(self):
-        """توزيع عرض الأعمدة ليملأ كامل عرض الجدول مع الحفاظ على نسبها."""
+        """توزيع عرض الأعمدة الظاهرة ليملأ كامل عرض الجدول مع الحفاظ على نسبها."""
         if not hasattr(self, "table"):
             return
         available = self.table.viewport().width()
         if available <= 0:
             return
-        count = self.table.columnCount()
-        widths = [self.table.columnWidth(c) for c in range(count)]
-        total = sum(widths)
+        visible = self._visible_columns() or list(range(len(self.COLS)))
+        widths = {column: self.table.columnWidth(column) for column in visible}
+        total = sum(widths.values())
         if total <= 0:
-            widths = list(self.COLUMN_WIDTHS)
-            total = sum(widths)
-        scaled = [max(48, available * w // total) for w in widths]
-        # تصحيح التقريب في عمود الموضوع حتى يساوي المجموع عرض الأب بالضبط
-        scaled[4] += available - sum(scaled)
-        if scaled[4] < 80:
-            scaled[4] = 80
+            widths = {column: self.COLUMN_WIDTHS[column] for column in visible}
+            total = sum(widths.values())
+        scaled = {column: max(48, available * width // total)
+                  for column, width in widths.items()}
+        absorb = self._absorb_column()
+        if absorb is not None:
+            scaled[absorb] += available - sum(scaled.values())
+            if scaled[absorb] < 80:
+                scaled[absorb] = 80
         self._fitting_columns = True
         try:
-            for c, w in enumerate(scaled):
-                if self.table.columnWidth(c) != w:
-                    self.table.setColumnWidth(c, w)
+            for column, width in scaled.items():
+                if self.table.columnWidth(column) != width:
+                    self.table.setColumnWidth(column, width)
         finally:
             self._fitting_columns = False
         self.table.resizeRowsToContents()
+        for row in getattr(self, "_separator_rows", set()):
+            if row < self.table.rowCount():
+                self.table.setRowHeight(row, 30)
 
     def _importance_icon(self, importance):
         """نقطة صغيرة ملوّنة أمام الموضوع للمراسلات المستعجلة أو السرية."""
@@ -744,6 +1207,25 @@ class MainWindow(QMainWindow):
             self._importance_icons[importance] = QIcon(pm)
         return self._importance_icons[importance]
 
+    @staticmethod
+    def _time_separator_label(received_date):
+        try:
+            received = date.fromisoformat(str(received_date)[:10])
+        except (TypeError, ValueError):
+            return "أقدم"
+        delta = (date.today() - received).days
+        if delta < 0:
+            return "تواريخ قادمة"
+        if delta == 0:
+            return "اليوم"
+        if delta == 1:
+            return "أمس"
+        if delta <= 7:
+            return "الأسبوع الماضي"
+        if delta <= 31:
+            return "الشهر الماضي"
+        return "أقدم"
+
     def _load_table(self, *_):
         self._save_pending_note()
         rows = query_mails(
@@ -759,11 +1241,42 @@ class MainWindow(QMainWindow):
             key = "received_date" if sec == 1 else "ref_date"
             rows = sorted(rows, key=lambda m: m[key] or "",
                           reverse=(order == Qt.DescendingOrder))
+        # فواصل زمنية عند الترتيب الافتراضي أو حسب تاريخ الاستلام فقط.
+        display_rows = []
+        if sec in (-1, 1):
+            current_label = None
+            for mail in rows:
+                label = self._time_separator_label(mail["received_date"])
+                if label != current_label:
+                    display_rows.append(("separator", label))
+                    current_label = label
+                display_rows.append(("mail", mail))
+        else:
+            display_rows = [("mail", mail) for mail in rows]
         t.setSortingEnabled(False)
         t.blockSignals(True)
-        t.setRowCount(len(rows))
+        t.clearSpans()
+        t.setRowCount(len(display_rows))
+        self._separator_rows = set()
         n_need = 0
-        for r, m in enumerate(rows):
+        for r, (kind, m) in enumerate(display_rows):
+            if kind == "separator":
+                item = QTableWidgetItem(m)
+                item.setFlags(Qt.ItemIsEnabled)
+                item.setTextAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+                item.setBackground(QBrush(QColor("#EEEDFE")))
+                item.setForeground(QBrush(QColor("#3C3489")))
+                font = QFont(item.font())
+                font.setBold(True)
+                font.setPointSize(max(9, font.pointSize() - 1))
+                item.setFont(font)
+                item.setData(Qt.UserRole, None)
+                item.setData(Qt.UserRole + 1, "separator")
+                t.setItem(r, 0, item)
+                t.setSpan(r, 0, 1, len(self.COLS))
+                t.setRowHeight(r, 30)
+                self._separator_rows.add(r)
+                continue
             need = m["reply_status"] == "need"
             n_need += need
             missing = not os.path.exists(full_path(m["rel_path"]))
@@ -850,7 +1363,7 @@ class MainWindow(QMainWindow):
             self._set_detail(None)
 
     def _note_item_changed(self, item):
-        if item.column() != self.NOTE_COL:
+        if item.column() != self.NOTE_COL or item.row() in self._separator_rows:
             return
         id_item = self.table.item(item.row(), 0)
         if not id_item:
@@ -872,8 +1385,7 @@ class MainWindow(QMainWindow):
             c.execute("UPDATE mail SET notes=? WHERE id=?", (text, mail_id))
         if getattr(self, "current_id", None) == mail_id and hasattr(self, "dv"):
             self.dv["notes"].setText(text or "—")
-        if hasattr(self, "status"):
-            self.status.showMessage("تم حفظ الملاحظة", 2500)
+        self.show_toast("تم حفظ الملاحظة", 2200)
 
     def _on_select(self):
         mid = sel_id(self.table)
@@ -959,15 +1471,24 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Pillow غير مثبت", "شغّل في الطرفية:\npip install Pillow")
             return
         d = ScanDialog(self)
-        d.mail_saved.connect(lambda mid: self._refresh_all(mid or self.current_id))
+        self._scan_saved_count = 0
+        d.mail_saved.connect(self._scan_saved)
         d.exec_()
         self._refresh_all(self.current_id)
+        if self._scan_saved_count:
+            self.show_toast(
+                f"تم حفظ {self._scan_saved_count} مراسلة من المسح.")
+
+    def _scan_saved(self, mail_id):
+        self._scan_saved_count = getattr(self, "_scan_saved_count", 0) + 1
+        self._refresh_all(mail_id or self.current_id)
 
     def _refresh_all(self, keep=None):
         self._keep_id = keep
         self._reload_filters()
         self._rebuild_tabs()
         self._load_table()
+        self._refresh_disk_warning()
 
     def _add_manual(self):
         d = MailDialog(self)
@@ -980,6 +1501,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "خطأ", f"تعذّر الحفظ:\n{e}")
             return
         self._refresh_all(mid)
+        self.show_toast("تمت إضافة المراسلة.")
 
     def _edit_current(self):
         if not self.current_id:
@@ -998,6 +1520,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "خطأ", f"تعذّر التعديل:\n{e}")
             return
         self._refresh_all(self.current_id)
+        self.show_toast("تم حفظ التعديلات.")
 
     def _delete_current(self):
         if self.table.state() == QAbstractItemView.EditingState:
@@ -1045,7 +1568,7 @@ class MainWindow(QMainWindow):
             return
         self._deleted_stack.append((record, trash_path))
         self._refresh_all(None)
-        self.status.showMessage("تم الحذف. اضغط Ctrl+Z داخل الجدول للتراجع.", 6000)
+        self.show_toast("تم الحذف. اضغط Ctrl+Z داخل الجدول للتراجع.", 6000)
 
     def _undo_delete(self):
         if not self._deleted_stack:
@@ -1086,6 +1609,7 @@ class MainWindow(QMainWindow):
             return
         self._deleted_stack.pop()
         self._refresh_all(record["id"])
+        self.show_toast("تم التراجع عن الحذف.")
 
     def _open_pdf(self, *_):
         if not self.current_id:
@@ -1143,7 +1667,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "كلمة السر", "كلمة السر غير صحيحة.")
                 return
         if self._set_new_password():
-            QMessageBox.information(self, "كلمة السر", "تم حفظ كلمة السر.")
+            self.show_toast("تم حفظ كلمة السر.")
 
     def _require_unlock(self):
         now = datetime.now()

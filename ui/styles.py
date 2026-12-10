@@ -31,6 +31,15 @@ QHeaderView::section { background:#FBFAF7; color:#5F5E5A; border:none;
     padding:9px 10px; font-weight:bold; font-size:12px; }
 QHeaderView::section:hover { background:#F1EFE8; }
 QLabel#gridEmpty { background:transparent; color:#A8A7A0; font-size:15px; }
+QLabel#toast { background:#26215C; color:#FFFFFF; border:1px solid #4840A0;
+    border-radius:10px; padding:10px 18px; font-size:13px; font-weight:bold; }
+QLabel#diskWarning { background:#FFF3CD; color:#7A4A00; border:1px solid #F5C76A;
+    border-radius:8px; padding:7px 12px; font-size:12px; font-weight:bold; }
+QLabel#diskCritical { background:#FCEBEB; color:#A32D2D; border:1px solid #F09595;
+    border-radius:8px; padding:7px 12px; font-size:12px; font-weight:bold; }
+QLabel#dropHint { background:rgba(83,74,183,0.92); color:#FFFFFF;
+    border:2px dashed #FFFFFF; border-radius:14px; padding:24px;
+    font-size:17px; font-weight:bold; }
 QTabBar::tab { padding:10px 18px; background:transparent; color:#5F5E5A;
     border-bottom:3px solid transparent; }
 QTabBar::tab:selected { color:#3C3489; border-bottom:3px solid #534AB7; font-weight:bold; }

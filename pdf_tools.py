@@ -1,13 +1,13 @@
 """
-أدوات PDF: الختم، كتابة ملف المراسلة، إضافة الصفحات، الملف التجريبي.
+أدوات PDF: كتابة ملف المراسلة، إضافة الصفحات، الملف التجريبي.
 """
 
 import io
 import os
+import shutil
 import tempfile
 
-from deps import FITZ_OK, Image, ImageDraw, ImageFont, fitz
-from config import APP_NAME
+from deps import FITZ_OK, Image, fitz
 
 
 def make_placeholder_pdf(path, pages=1, label="Sample"):
@@ -37,41 +37,6 @@ def make_placeholder_pdf(path, pages=1, label="Sample"):
         f.write(out)
 
 
-def _load_font(size):
-    candidates = [
-        r"C:\Windows\Fonts\tahoma.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "arial.ttf", "DejaVuSans.ttf", "Arial.ttf",
-    ]
-    for name in candidates:
-        try:
-            return ImageFont.truetype(name, size)
-        except Exception:
-            continue
-    try:
-        return ImageFont.load_default(size)
-    except TypeError:
-        return ImageFont.load_default()
-
-
-def stamp_first_page(img, seq, year, recv_date):
-    """ختم صغير في شريط أبيض أسفل الصفحة الأولى (لا يغطي نص الوثيقة)."""
-    w, h = img.size
-    strip = max(26, int(h * 0.035))
-    canvas = Image.new("L" if img.mode == "L" else "RGB", (w, h + strip), "white")
-    canvas.paste(img, (0, 0))
-    d = ImageDraw.Draw(canvas)
-    size = max(11, int(strip * 0.55))
-    font = _load_font(size)
-    text = f"No. {seq}/{year}   |   {recv_date}   |   {APP_NAME}"
-    tw = d.textlength(text, font=font)
-    d.text(((w - tw) / 2, h + (strip - size) / 2 - 1), text, fill=0, font=font)
-    return canvas
-
-
 def _prepared_page_image(src, rot):
     with Image.open(src) as opened:
         im = opened.copy()
@@ -99,10 +64,8 @@ def make_pdf_writer(spec, recv_date):
         if FITZ_OK:
             doc = fitz.open()
             try:
-                for i, (src, rot, dpi) in enumerate(spec):
+                for src, rot, dpi in spec:
                     im = _prepared_page_image(src, rot)
-                    if i == 0:
-                        im = stamp_first_page(im, seq, year, recv_date)
                     _add_image_page(doc, im, dpi)
                     im.close()
                 doc.save(path, garbage=4, deflate=True)
@@ -110,13 +73,112 @@ def make_pdf_writer(spec, recv_date):
                 doc.close()
             return
         pages = []
-        for i, (src, rot, dpi) in enumerate(spec):
-            im = _prepared_page_image(src, rot)
-            if i == 0:
-                im = stamp_first_page(im, seq, year, recv_date)
-            pages.append(im)
+        for src, rot, dpi in spec:
+            pages.append(_prepared_page_image(src, rot))
         pages[0].save(path, "PDF", resolution=float(spec[0][2]), save_all=True,
                       append_images=pages[1:])
+    return writer
+
+
+IMPORT_IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp", ".gif",
+}
+IMPORT_EXTENSIONS = IMPORT_IMAGE_EXTENSIONS | {".pdf"}
+
+
+def import_file_info(path):
+    """يتحقق من ملف مستورد ويرجع نوعه وعدد صفحاته قبل إنشاء المراسلة."""
+    ext = os.path.splitext(path or "")[1].lower()
+    if ext not in IMPORT_EXTENSIONS:
+        raise ValueError("الصيغة غير مدعومة. استعمل PDF أو صورة JPG/PNG/TIFF/WebP.")
+    if not os.path.isfile(path):
+        raise ValueError("الملف غير موجود.")
+    if ext == ".pdf":
+        if not FITZ_OK:
+            raise RuntimeError("مكتبة PyMuPDF غير مثبتة، وهي مطلوبة لاستيراد PDF.")
+        try:
+            doc = fitz.open(path)
+            try:
+                if doc.needs_pass:
+                    raise ValueError("ملف PDF محمي بكلمة سر، افتح حمايته أولًا.")
+                pages = doc.page_count
+            finally:
+                doc.close()
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"تعذّر قراءة ملف PDF: {exc}") from exc
+        if pages < 1:
+            raise ValueError("ملف PDF لا يحتوي على صفحات.")
+        return {"kind": "pdf", "pages": pages}
+    if Image is None:
+        raise RuntimeError("مكتبة Pillow غير مثبتة، وهي مطلوبة لاستيراد الصور.")
+    try:
+        with Image.open(path) as image:
+            image.verify()
+        with Image.open(path) as image:
+            pages = int(getattr(image, "n_frames", 1) or 1)
+    except Exception as exc:
+        raise ValueError(f"تعذّرت قراءة الصورة: {exc}") from exc
+    return {"kind": "image", "pages": max(1, pages)}
+
+
+def _imported_image_frames(path):
+    """صور الملف كلها (إطارات TIFF/GIF أيضًا) مع تصحيح اتجاه EXIF."""
+    try:
+        from PIL import ImageOps
+    except ImportError:
+        ImageOps = None
+    frames = []
+    with Image.open(path) as opened:
+        for index in range(int(getattr(opened, "n_frames", 1) or 1)):
+            opened.seek(index)
+            frame = opened.copy()
+            if ImageOps is not None:
+                frame = ImageOps.exif_transpose(frame)
+            if frame.mode not in ("L", "RGB"):
+                frame = frame.convert("RGB")
+            dpi = opened.info.get("dpi", (200, 200))
+            try:
+                dpi = float(dpi[0] if isinstance(dpi, (tuple, list)) else dpi)
+            except (TypeError, ValueError, IndexError):
+                dpi = 200
+            frames.append((frame, dpi if 50 <= dpi <= 1200 else 200))
+    return frames
+
+
+def make_import_writer(source_paths, recv_date):
+    """كاتب ملف لمراسلة مستوردة: PDF يُنسخ كما هو، والصور تُجمع في PDF دون أي علامة."""
+    source_paths = list(source_paths)
+
+    def writer(path, seq, year):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if len(source_paths) == 1 and source_paths[0].lower().endswith(".pdf"):
+            if os.path.abspath(source_paths[0]) != os.path.abspath(path):
+                shutil.copy2(source_paths[0], path)
+            return
+        frames = []
+        try:
+            for source in source_paths:
+                frames.extend(_imported_image_frames(source))
+            if not frames:
+                raise ValueError("لا توجد صفحات صالحة للاستيراد.")
+            if FITZ_OK:
+                doc = fitz.open()
+                try:
+                    for image, dpi in frames:
+                        _add_image_page(doc, image, dpi)
+                    doc.save(path, garbage=4, deflate=True)
+                finally:
+                    doc.close()
+            else:
+                images = [image for image, _dpi in frames]
+                images[0].save(path, "PDF", resolution=float(frames[0][1]),
+                               save_all=True, append_images=images[1:])
+        finally:
+            for image, _dpi in frames:
+                image.close()
+
     return writer
 
 

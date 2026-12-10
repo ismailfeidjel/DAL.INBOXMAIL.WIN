@@ -2,16 +2,20 @@
 عناصر واجهة مشتركة: حقول التاريخ، جداول، رأس الجدول بفلاتر Excel.
 """
 
+import html
 from datetime import date
 
-from PyQt5.QtCore import QDate, QLocale, QPoint, QRect, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPolygon
+from PyQt5.QtCore import QDate, QLocale, QPoint, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QPainter, QPolygon, QTextDocument, QTextOption
 from PyQt5.QtWidgets import (
     QAbstractItemView, QCheckBox, QDateEdit, QDialog, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QStyle,
-    QStyleOptionHeader, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout,
-    QWidget
+    QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMenu, QPushButton, QStyle, QStyledItemDelegate, QStyleOptionHeader,
+    QStyleOptionViewItem, QTableWidget, QTableWidgetItem, QToolButton,
+    QVBoxLayout, QWidget
 )
+
+from repository import normalize_arabic, normalize_arabic_with_map
 
 
 def opt_date(value=""):
@@ -40,6 +44,165 @@ def with_clear(d):
     h.addWidget(d, 1)
     h.addWidget(b)
     return w
+
+
+class Toast(QLabel):
+    """إشعار نجاح خفيف يظهر أسفل النافذة ويختفي وحده."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("toast")
+        self.setWordWrap(True)
+        self.setAlignment(Qt.AlignCenter)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+        self.hide()
+
+    def show_message(self, text, duration=3400):
+        self.setText(text)
+        self.adjustSize()
+        width = min(max(280, self.sizeHint().width()), max(280, self.parent().width() - 48))
+        self.setFixedWidth(width)
+        self.adjustSize()
+        self._place()
+        self.show()
+        self.raise_()
+        self._timer.start(duration)
+
+    def _place(self):
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        x = max(12, (parent.width() - self.width()) // 2)
+        y = max(12, parent.height() - self.height() - 54)
+        self.move(x, y)
+
+    def reposition(self):
+        if self.isVisible():
+            self._place()
+
+
+def show_toast(widget, text, duration=3400):
+    """يعرض Toast على النافذة الرئيسية التي ينتمي إليها العنصر."""
+    window = widget.window() if widget is not None else None
+    if window is None:
+        return
+    toast = getattr(window, "_toast", None)
+    if toast is None or toast.parentWidget() is not window:
+        toast = Toast(window)
+        window._toast = toast
+    toast.show_message(text, duration)
+
+
+def search_highlight_ranges(text, query):
+    """مواضع كلمات البحث في النص الأصلي بعد التطبيع العربي."""
+    text = str(text or "")
+    terms = normalize_arabic(query).split()
+    if not text or not terms:
+        return []
+    normalized, positions = normalize_arabic_with_map(text)
+    ranges = []
+    for term in terms:
+        start = 0
+        while True:
+            found = normalized.find(term, start)
+            if found < 0:
+                break
+            end = found + len(term)
+            original_start = positions[found]
+            original_end = positions[end - 1] + 1
+            # ضمّ التشكيل أو التطويل الملتصق بنهاية الكلمة إلى التمييز.
+            while original_end < len(text) and text[original_end] in "ًٌٍَُِّْٰـ":
+                original_end += 1
+            ranges.append((original_start, original_end))
+            start = found + max(1, len(term))
+    ranges.sort()
+    merged = []
+    for start, end in ranges:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+class SearchHighlightDelegate(QStyledItemDelegate):
+    """تمييز كلمات البحث داخل الجهة والموضوع والملاحظة."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.query = ""
+
+    def set_query(self, query):
+        self.query = str(query or "").strip()
+
+    def _document(self, text, option, width):
+        ranges = search_highlight_ranges(text, self.query)
+        if not ranges:
+            return None
+        parts, pos = [], 0
+        for start, end in ranges:
+            parts.append(html.escape(text[pos:start]))
+            parts.append(
+                '<span style="background-color:#FFE58A;color:#1C1C1A;">'
+                + html.escape(text[start:end]) + "</span>")
+            pos = end
+        parts.append(html.escape(text[pos:]))
+        body = "".join(parts).replace("\n", "<br>")
+        doc = QTextDocument()
+        doc.setDefaultFont(option.font)
+        text_option = QTextOption(Qt.AlignRight | Qt.AlignVCenter)
+        text_option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        text_option.setTextDirection(Qt.RightToLeft)
+        doc.setDefaultTextOption(text_option)
+        doc.setHtml(f'<div dir="rtl" align="right">{body}</div>')
+        doc.setTextWidth(max(30, width))
+        return doc
+
+    def paint(self, painter, option, index):
+        text = str(index.data(Qt.DisplayRole) or "")
+        if not self.query or not search_highlight_ranges(text, self.query):
+            super().paint(painter, option, index)
+            return
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        icon = opt.icon
+        opt.text = ""
+        opt.icon = type(icon)()
+        widget = opt.widget
+        style = widget.style() if widget else None
+        if style:
+            style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
+        rect = QRect(option.rect)
+        rect.adjust(10, 5, -10, -5)
+        if not icon.isNull():
+            icon_rect = QRect(rect.right() - 14, rect.center().y() - 6, 12, 12)
+            icon.paint(painter, icon_rect, Qt.AlignCenter)
+            rect.adjust(0, 0, -18, 0)
+        doc = self._document(text, option, rect.width())
+        if doc is None:
+            return
+        painter.save()
+        painter.setClipRect(option.rect)
+        y = rect.y() + max(0, (rect.height() - doc.size().height()) / 2)
+        painter.translate(rect.x(), y)
+        doc.drawContents(painter, QRectF(0, 0, rect.width(), rect.height()))
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        text = str(index.data(Qt.DisplayRole) or "")
+        if not self.query or option.rect.width() <= 30:
+            return size
+        width = option.rect.width() - 20
+        if not index.data(Qt.DecorationRole) is None:
+            width -= 18
+        doc = self._document(text, option, width)
+        if doc is not None:
+            size.setHeight(max(size.height(), int(doc.size().height()) + 12))
+        return size
 
 
 class RefNoEdit(QLineEdit):
@@ -128,6 +291,7 @@ class ExcelFilterHeader(QHeaderView):
     filter_clicked = pyqtSignal(int)
     clear_sort_requested = pyqtSignal()
     clear_filter_requested = pyqtSignal(int)
+    columns_menu_requested = pyqtSignal(QPoint)
 
     def __init__(self, parent=None):
         super().__init__(Qt.Horizontal, parent)
@@ -214,6 +378,11 @@ class ExcelFilterHeader(QHeaderView):
         act_filter.triggered.connect(
             lambda _checked=False, col=logical_index:
             self.clear_filter_requested.emit(col))
+        menu.addSeparator()
+        act_columns = menu.addAction("إظهار / إخفاء الأعمدة")
+        act_columns.triggered.connect(
+            lambda _checked=False, pos=event.globalPos():
+            self.columns_menu_requested.emit(pos))
         menu.exec_(event.globalPos())
 
 

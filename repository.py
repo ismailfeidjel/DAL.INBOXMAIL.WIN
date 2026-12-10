@@ -5,12 +5,53 @@
 import os
 import re
 import shutil
+import unicodedata
 from datetime import date, datetime
 
 import paths
 from database import db
 from paths import full_path, rel_path_for, safe_name, unique_rel
 from pdf_tools import make_placeholder_pdf
+
+
+_ARABIC_REPLACEMENTS = str.maketrans({
+    "أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا",
+    "ؤ": "و", "ئ": "ي", "ة": "ه", "ى": "ي",
+    "ی": "ي", "ک": "ك", "ۀ": "ه",
+    **{chr(0x660 + i): str(i) for i in range(10)},
+    **{chr(0x6F0 + i): str(i) for i in range(10)},
+})
+_ARABIC_MARKS = set("ًٌٍَُِّْٰـ")
+_ARABIC_MARKS.update(chr(code) for code in range(0x6D6, 0x6EE))
+
+
+def normalize_arabic_with_map(text):
+    """تطبيع عربي للبحث مع خريطة من كل حرف مطبّع إلى موضعه في النص الأصلي."""
+    chars, positions = [], []
+    pending_space = None
+    for index, raw_char in enumerate(str(text or "")):
+        for char in unicodedata.normalize("NFKC", raw_char):
+            if char in _ARABIC_MARKS:
+                continue
+            char = char.translate(_ARABIC_REPLACEMENTS).casefold()
+            if char.isspace():
+                if chars and pending_space is None:
+                    pending_space = index
+                continue
+            if pending_space is not None:
+                chars.append(" ")
+                positions.append(pending_space)
+                pending_space = None
+            # casefold قد يحوّل حرفًا واحدًا إلى أكثر من حرف في لغات أخرى.
+            for normalized_char in char:
+                chars.append(normalized_char)
+                positions.append(index)
+    return "".join(chars), positions
+
+
+def normalize_arabic(text):
+    """تجاهل الهمزات والتاء المربوطة والياء والتشكيل عند البحث."""
+    return normalize_arabic_with_map(text)[0]
 
 
 def next_seq(year):
@@ -221,15 +262,17 @@ def query_mails(cat=None, year=None, month=None, reply=None, sender_id=None,
         sql += " AND m.received_date>=?"; a.append(date_from)
     if date_to:
         sql += " AND m.received_date<=?"; a.append(date_to)
-    if text:
-        escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        lk = f"%{escaped}%"
-        sql += (" AND (m.subject LIKE ? ESCAPE '\\' OR CAST(m.seq AS TEXT) LIKE ? ESCAPE '\\' "
-                "OR s.name LIKE ? ESCAPE '\\' OR m.ref_no LIKE ? ESCAPE '\\')")
-        a += [lk, lk, lk, lk]
     sql += " ORDER BY m.received_date DESC, m.seq DESC"
     with db() as c:
-        return c.execute(sql, a).fetchall()
+        rows = c.execute(sql, a).fetchall()
+    terms = normalize_arabic(text).split()
+    if terms:
+        def matches(row):
+            haystack = normalize_arabic(" ".join(str(row[key] or "") for key in (
+                "seq", "subject", "sender", "ref_no", "notes")))
+            return all(term in haystack for term in terms)
+        rows = [row for row in rows if matches(row)]
+    return rows
 
 
 def need_counts():

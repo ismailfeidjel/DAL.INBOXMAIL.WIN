@@ -18,11 +18,11 @@ import paths
 from config import APP_NAME, MONTHS_AR, REPLY, SCAN_DEFAULTS, SEED_SAMPLE, SIMULATE_SCANNER
 from database import db, get_setting
 from importer import import_senders, read_sender_import_file
-from paths import open_path, safe_name
+from paths import archive_disk_info, format_bytes, open_path, safe_name
 from repository import add_dept, add_sender, rename_sender_folder
 from ui.dialogs import DeptDialog, SenderDialog
 from ui.icons import make_nav_icon
-from ui.widgets import item, make_table, sel_id
+from ui.widgets import item, make_table, sel_id, show_toast
 
 
 class SendersPage(QWidget):
@@ -74,6 +74,7 @@ class SendersPage(QWidget):
             add_sender(d.values())
             self.refresh()
             self.changed.emit()
+            show_toast(self, "تمت إضافة الجهة.")
 
     def import_file(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -99,7 +100,10 @@ class SendersPage(QWidget):
             message += f"\nتنبيه: {summary['similar']} اسم مشابه جدًا لاسم موجود."
         if summary["errors"]:
             message += "\n\nأخطاء:\n" + "\n".join(summary["errors"][:8])
-        QMessageBox.information(self, "نتيجة الاستيراد", message)
+        if summary["similar"] or summary["errors"]:
+            QMessageBox.information(self, "نتيجة الاستيراد", message)
+        else:
+            show_toast(self, message)
 
     def edit(self):
         sid = sel_id(self.t)
@@ -123,6 +127,7 @@ class SendersPage(QWidget):
                       (v["name"], v["category"], v["address"], v["phone"], v["notes"], sid))
         self.refresh()
         self.changed.emit()
+        show_toast(self, "تم حفظ تعديلات الجهة.")
 
     def toggle(self):
         sid = sel_id(self.t)
@@ -131,6 +136,7 @@ class SendersPage(QWidget):
                 c.execute("UPDATE senders SET active=1-active WHERE id=?", (sid,))
             self.refresh()
             self.changed.emit()
+            show_toast(self, "تم تحديث حالة الجهة.")
 
     def delete(self):
         sid = sel_id(self.t)
@@ -155,6 +161,7 @@ class SendersPage(QWidget):
                 pass
             self.refresh()
             self.changed.emit()
+            show_toast(self, "تم حذف الجهة.")
 
 
 class DeptsPage(QWidget):
@@ -206,6 +213,7 @@ class DeptsPage(QWidget):
             return
         self.refresh()
         self.changed.emit()
+        show_toast(self, "تم الحفظ.")
 
     def add(self):
         d = DeptDialog(self)
@@ -674,6 +682,7 @@ class SettingsPage(QWidget):
         pair.setSpacing(12)
         root_card = self._path_card("المجلد الرئيسي")
         backup_card = self._path_card("مجلد النسخ الاحتياطي")
+        self.root_card = root_card
         self.lbl_root = root_card.value
         self.lbl_backup = backup_card.value
         self.lbl_last_backup = backup_card.meta
@@ -890,6 +899,19 @@ class SettingsPage(QWidget):
             mails, senders = 0, 0
         self.stat_mail.value_label.setText(str(mails))
         self.stat_senders.value_label.setText(str(senders))
-        root_card = self.lbl_root.parent()
+        root_card = getattr(self, "root_card", None)
         if root_card is not None and hasattr(root_card, "meta"):
-            root_card.meta.setText("ملفات المراسلات ومجلدات الجهات تُحفظ هنا.")
+            try:
+                info = archive_disk_info()
+                warning = "⚠ مساحة منخفضة — " if info["level"] != "ok" else ""
+                root_card.meta.setText(
+                    f"{warning}حجم الأرشيف: {format_bytes(info['archive_bytes'])} | "
+                    f"المتبقي على القرص: {format_bytes(info['free_bytes'])} من "
+                    f"{format_bytes(info['total_bytes'])}")
+                root_card.meta.setStyleSheet(
+                    "color:#A32D2D;font-weight:bold;"
+                    if info["level"] == "critical"
+                    else "color:#7A4A00;font-weight:bold;"
+                    if info["level"] == "warning" else "")
+            except Exception:
+                root_card.meta.setText("ملفات المراسلات ومجلدات الجهات تُحفظ هنا.")

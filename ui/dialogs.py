@@ -250,7 +250,29 @@ class MailDialog(QDialog):
             self.rb[key] = b
             b.toggled.connect(self._sync)
         self.rb[row["reply_status"] if row else "none"].setChecked(True)
-        self.dt_due = opt_date(row["due_date"] if row else "")
+        # آخر أجل للرد مثل تاريخ مراسلة المرسل: سنة وشهر جاهزان، واليوم فارغ
+        due_parts = (row["due_date"] if row else "").split("-")
+        self.ed_due_year = QLineEdit(
+            due_parts[0] if len(due_parts) == 3 else str(today.year))
+        self.ed_due_month = QLineEdit(
+            due_parts[1] if len(due_parts) == 3 else f"{today.month:02d}")
+        self.ed_due_day = QLineEdit(due_parts[2] if len(due_parts) == 3 else "")
+        for ed, ph, width in [(self.ed_due_year, "السنة", 70),
+                              (self.ed_due_month, "الشهر", 55),
+                              (self.ed_due_day, "اليوم", 55)]:
+            ed.setPlaceholderText(ph)
+            ed.setMaxLength(4 if ed is self.ed_due_year else 2)
+            ed.setFixedWidth(width)
+            ed.setAlignment(Qt.AlignCenter)
+        due_w = QWidget()
+        due_l = QHBoxLayout(due_w)
+        due_l.setContentsMargins(0, 0, 0, 0)
+        for lbl, ed in [("السنة", self.ed_due_year), ("الشهر", self.ed_due_month),
+                        ("اليوم", self.ed_due_day)]:
+            due_l.addWidget(QLabel(lbl))
+            due_l.addWidget(ed)
+        due_l.addStretch()
+        self.w_due = due_w
         self.ed_rno = QLineEdit(row["reply_no"] if row else "")
         self.dt_rdate = opt_date(row["reply_date"] if row else "")
         self.sp_pages = QSpinBox()
@@ -260,7 +282,7 @@ class MailDialog(QDialog):
         self.ed_notes = QPlainTextEdit(row["notes"] if row else "")
         self.ed_notes.setFixedHeight(60)
 
-        self.w_due, self.w_rdate = with_clear(self.dt_due), with_clear(self.dt_rdate)
+        self.w_rdate = with_clear(self.dt_rdate)
         f.addRow("رقم الوارد", self.lbl_num)
         f.addRow("تاريخ الاستلام", self.dt_recv)
         f.addRow("الجهة المرسلة", sw)
@@ -345,6 +367,16 @@ class MailDialog(QDialog):
         except (TypeError, ValueError):
             return None
 
+    def _due_date_value(self):
+        day = self.ed_due_day.text().strip()
+        if not day:
+            return ""
+        try:
+            return date(int(self.ed_due_year.text()), int(self.ed_due_month.text()),
+                        int(day)).isoformat()
+        except (TypeError, ValueError):
+            return None
+
     def _duplicate_ref(self):
         """مراسلة سابقة لنفس الجهة وبالرقم نفسه لمراسلة المرسل (تنبيه لا منع)."""
         ref = self._ref_no_value()
@@ -389,6 +421,10 @@ class MailDialog(QDialog):
                                 "السنة مرتبطة برقم الوارد واسم الملف، ويمكن التعديل داخل السنة نفسها فقط.")
             self.dt_recv.setDate(QDate.fromString(self.row["received_date"], "yyyy-MM-dd"))
             return
+        if self.rb["need"].isChecked() and self._due_date_value() is None:
+            QMessageBox.warning(self, "تاريخ غير صحيح",
+                                "تحقق من سنة وشهر ويوم آخر أجل للرد.")
+            return
         rd = self._ref_date_value()
         if rd is None:
             QMessageBox.warning(self, "تاريخ غير صحيح",
@@ -417,7 +453,7 @@ class MailDialog(QDialog):
             subject=self.ed_subject.text().strip(), importance=self.cmb_imp.currentText(),
             ref_no=self._ref_no_value(), ref_date=self._ref_date_value() or "",
             reply_status=st,
-            due_date=opt_val(self.dt_due) if st == "need" else "",
+            due_date=(self._due_date_value() or "") if st == "need" else "",
             reply_no=self.ed_rno.text().strip() if st == "done" else "",
             reply_date=opt_val(self.dt_rdate) if st == "done" else "",
             notes=self.ed_notes.toPlainText().strip(), pages=self.sp_pages.value())

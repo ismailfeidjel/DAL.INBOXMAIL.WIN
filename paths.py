@@ -7,6 +7,7 @@ ROOT / DB_PATH / BACKUP_DIR تتغير عند التشغيل، فاقرأها د
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -88,6 +89,54 @@ def unique_rel(rel):
         cand = "\\".join((folder, new_name)) if folder else new_name
         n += 1
     return cand
+
+
+def format_bytes(size):
+    """حجم مقروء بالعربية: بايت، كيلوبايت، ميغابايت، غيغابايت..."""
+    value = float(max(0, size or 0))
+    for unit in ("بايت", "كيلوبايت", "ميغابايت", "غيغابايت", "تيرابايت"):
+        if value < 1024 or unit == "تيرابايت":
+            shown = f"{value:.0f}" if value >= 100 or unit == "بايت" else f"{value:.1f}"
+            return f"{shown} {unit}"
+        value /= 1024
+
+
+def archive_disk_info(root=None):
+    """حجم الأرشيف والمساحة المتبقية على قرصه ومستوى التحذير."""
+    root = root or ROOT
+    archive_bytes = 0
+    if root and os.path.isdir(root):
+        for folder, _dirs, files in os.walk(root):
+            for name in files:
+                try:
+                    archive_bytes += os.path.getsize(os.path.join(folder, name))
+                except OSError:
+                    pass
+    probe = root
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    try:
+        usage = shutil.disk_usage(probe or ".")
+        total, free = usage.total, usage.free
+    except OSError:
+        total, free = 0, 0
+    free_ratio = free / total if total else 1
+    if free and (free < 1024 ** 3 or free_ratio < 0.03):
+        level = "critical"
+    elif free and (free < 5 * 1024 ** 3 or free_ratio < 0.10):
+        level = "warning"
+    else:
+        level = "ok"
+    return {
+        "archive_bytes": archive_bytes,
+        "total_bytes": total,
+        "free_bytes": free,
+        "free_ratio": free_ratio,
+        "level": level,
+    }
 
 
 def open_path(p):
