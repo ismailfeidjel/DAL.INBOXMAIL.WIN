@@ -5,7 +5,7 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-foreach ($file in @("main.py", "config.py", "requirements.txt", "app.ico")) {
+foreach ($file in @("main.py", "config.py", "patch_config.py", "requirements.txt", "app.ico")) {
     if (-not (Test-Path ".\$file")) {
         throw "$file not found. Put this script and app.ico in the project root."
     }
@@ -59,7 +59,7 @@ Copy-Item $configPath $configBackup -Force
 try {
     # Smoke test first, with the simulated scanner: it scans feeder + glass
     # pages, so it must never drive the real scanner during the build.
-    & $python -c 'import re,pathlib; p=pathlib.Path("config.py"); b=p.read_bytes(); b=re.sub(rb"(?m)^SIMULATE_SCANNER.*$", b"SIMULATE_SCANNER = True", b); p.write_bytes(b)'
+    & $python patch_config.py smoke
     if ($LASTEXITCODE -ne 0) { throw "Could not patch config.py for the smoke test." }
 
     Write-Host "Running smoke test (simulated scanner) ..."
@@ -68,7 +68,7 @@ try {
 
     # Production settings only inside the built EXE; restore config.py afterwards.
     Copy-Item $configBackup $configPath -Force
-    & $python -c 'import re,pathlib; p=pathlib.Path("config.py"); b=p.read_bytes(); b=re.sub(rb"(?m)^USE_D_DRIVE.*$", b"USE_D_DRIVE = True", b); b=re.sub(rb"(?m)^SIMULATE_SCANNER.*$", b"SIMULATE_SCANNER = False", b); b=re.sub(rb"(?m)^SEED_SAMPLE.*$", b"SEED_SAMPLE = False", b); b=re.sub(rb"(?m)^INTERNAL_PDF_READER.*$", b"INTERNAL_PDF_READER = False", b); p.write_bytes(b)'
+    & $python patch_config.py production
     if ($LASTEXITCODE -ne 0) { throw "Could not patch config.py for production." }
 
     Write-Host "Building EXE ..."
