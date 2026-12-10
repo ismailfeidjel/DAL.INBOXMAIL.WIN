@@ -11,18 +11,35 @@ foreach ($file in @("main.py", "config.py", "requirements.txt", "app.ico")) {
     }
 }
 
-$launcher = $null
-foreach ($version in @("-3.12", "-3.11", "-3")) {
-    & py $version -c "import sys; print(sys.version)" *> $null
-    if ($LASTEXITCODE -eq 0) { $launcher = $version; break }
-}
-if (-not $launcher) {
-    throw "Python 3 was not found. Install Python 3.12 (64-bit) and tick 'py launcher'."
+function Test-PythonCommand {
+    param([string[]]$Command)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $cmdArgs = @(); if ($Command.Count -gt 1) { $cmdArgs = $Command[1..($Command.Count - 1)] }
+        & $Command[0] @cmdArgs -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $previous
+    }
 }
 
 if (-not (Test-Path ".\.venv\Scripts\python.exe")) {
-    Write-Host "Creating .venv with py $launcher ..."
-    & py $launcher -m venv .venv
+    $creator = $null
+    foreach ($version in @("-3.12", "-3.11", "-3")) {
+        if (Test-PythonCommand @("py", $version)) { $creator = @("py", $version); break }
+    }
+    if (-not $creator -and (Test-PythonCommand @("python"))) {
+        $creator = @("python")
+    }
+    if (-not $creator) {
+        throw "No Python 3.10+ runtime found. Install Python 3.12 (64-bit) from python.org, tick 'py launcher' and 'Add python.exe to PATH', then run this script again."
+    }
+    Write-Host "Creating .venv with $($creator -join ' ') ..."
+    $creatorArgs = @(); if ($creator.Count -gt 1) { $creatorArgs = $creator[1..($creator.Count - 1)] }
+    & $creator[0] @creatorArgs -m venv .venv
     if ($LASTEXITCODE -ne 0) { throw "Could not create .venv." }
 }
 
