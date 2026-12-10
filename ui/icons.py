@@ -15,7 +15,8 @@ def make_nav_icon(kind, color=None):
               "delete": "#DC2626", "undo": "#D97706", "select": "#0F766E",
               "save": "#15803D", "close": "#64748B", "eye": "#0891B2",
               "open": "#2563EB", "edit": "#D97706", "panel": "#534AB7",
-              "add": "#15803D", "lock": "#B45309", "search": "#475569"}
+              "add": "#15803D", "lock": "#B45309", "search": "#475569",
+              "print": "#534AB7"}
     main = QColor(color or colors.get(kind, "#534AB7"))
     pix = QPixmap(48, 48)
     pix.fill(Qt.transparent)
@@ -115,6 +116,12 @@ def make_nav_icon(kind, color=None):
     elif kind == "panel":
         p.drawRoundedRect(10, 11, 28, 26, 3, 3)
         p.drawLine(27, 11, 27, 37)
+    elif kind == "print":
+        p.drawRoundedRect(15, 8, 18, 12, 2, 2)
+        p.drawRoundedRect(9, 18, 30, 14, 3, 3)
+        p.drawRoundedRect(15, 27, 18, 13, 2, 2)
+        p.setBrush(main)
+        p.drawEllipse(33, 22, 3, 3)
     elif kind == "add":
         p.drawLine(24, 13, 24, 35)
         p.drawLine(13, 24, 35, 24)

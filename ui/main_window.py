@@ -9,7 +9,7 @@ import shutil
 import tempfile
 from datetime import date, datetime, timedelta
 
-from PyQt5.QtCore import QEvent, QSize, Qt
+from PyQt5.QtCore import QEvent, QSize, QTimer, Qt
 from PyQt5.QtGui import (
     QBrush, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPixmap
 )
@@ -34,13 +34,14 @@ from database import db, get_setting, set_setting
 from paths import archive_disk_info, format_bytes, full_path, open_path, unique_rel
 from pdf_tools import IMPORT_EXTENSIONS, import_file_info, make_import_writer
 from repository import (
-    create_mail, current_year_counts, get_mail, purge_expired_trash, query_mails,
-    restore_mail, trash_mail, update_mail
+    create_mail, current_year_counts, due_reply_reminders, get_mail,
+    purge_expired_trash, query_mails, restore_mail, trash_mail, update_mail
 )
 from security import check_password, set_password
-from ui.dialogs import MailDialog
+from ui.dialogs import DailyWelcomeDialog, MailDialog
 from ui.icons import make_nav_icon
 from ui.pages import DeptsPage, SendersPage, SettingsPage, StatsPage, TrashPage
+from ui.pdf_reader import PdfReaderDialog
 from ui.scan_dialog import ScanDialog
 from ui.styles import STYLE
 from ui.widgets import (
@@ -80,6 +81,7 @@ class MainWindow(QMainWindow):
         self._toast = None
         self._disk_info = None
         self._restoring_columns = False
+        self._pdf_readers = set()
         self.setAcceptDrops(True)
         self.setWindowTitle(f"البريد الوارد — {APP_NAME}")
         self.setMinimumSize(1050, 650)
@@ -105,6 +107,50 @@ class MainWindow(QMainWindow):
         self._rebuild_tabs()
         self._load_table()
         self._refresh_disk_warning()
+        if QApplication.platformName() != "offscreen":
+            QTimer.singleShot(350, self._show_daily_welcome)
+
+    def _show_daily_welcome(self):
+        """نافذة ترحيب وتذكير تظهر عند أول فتح للبرنامج في اليوم فقط."""
+        today = date.today().isoformat()
+        if get_setting("last_daily_welcome_date") == today:
+            return False
+        set_setting("last_daily_welcome_date", today)
+        dialog = DailyWelcomeDialog(self, due_reply_reminders(days=7))
+        dialog.open_requested.connect(self._open_reminder_mail)
+        dialog.exec_()
+        return True
+
+    def _open_reminder_mail(self, mail_id):
+        """يُظهر المراسلة المختارة من التذكير ثم يفتح ملفها."""
+        m = get_mail(mail_id)
+        if not m:
+            return
+        self.cat = None
+        self.child_sender_id = None
+        self.sender_filter_ids = set()
+        self.reply_filter_statuses = set()
+        self._nav_current = "cat:"
+        if "cat:" in self.nav_buttons:
+            self.nav_buttons["cat:"].setChecked(True)
+        self.stack.setCurrentIndex(0)
+        self._set_side_panel_open(self._side_panel_open)
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self._highlight_delegate.set_query("")
+        self._reload_filters()
+        self.cmb_year.blockSignals(True)
+        self.cmb_year.setCurrentIndex(max(0, self.cmb_year.findData(m["year"])))
+        self.cmb_year.blockSignals(False)
+        self.cmb_month.blockSignals(True)
+        self.cmb_month.setCurrentIndex(0)
+        self.cmb_month.blockSignals(False)
+        self._rebuild_child_tabs()
+        self._update_header_filter_state()
+        self._refresh_all(mail_id)
+        self.current_id = mail_id
+        self._open_pdf()
 
     # ── بناء الواجهة ─────────────────────────────────────────────────────────
     def _build_ui(self):
@@ -1631,10 +1677,24 @@ class MainWindow(QMainWindow):
                 d.exec_()
                 self._refresh_all(m["id"])
             return
+        if not FITZ_OK:
+            try:
+                open_path(path)
+            except Exception as e:
+                QMessageBox.warning(self, "تعذّر الفتح", str(e))
+            return
         try:
-            open_path(path)
+            reader = PdfReaderDialog(
+                self, path, f"{m['seq']}/{m['year']} — {m['subject']}")
         except Exception as e:
-            QMessageBox.warning(self, "تعذّر الفتح", str(e))
+            QMessageBox.warning(self, "تعذّر فتح الملف", str(e))
+            return
+        self._pdf_readers.add(reader)
+        reader.destroyed.connect(
+            lambda _obj=None, r=reader: self._pdf_readers.discard(r))
+        reader.show()
+        reader.raise_()
+        reader.activateWindow()
 
     # ── كلمة السر ────────────────────────────────────────────────────────────
     def _ask_pw(self, title, label):

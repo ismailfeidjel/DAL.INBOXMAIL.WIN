@@ -454,3 +454,17 @@ def purge_expired_trash(days=TRASH_DAYS, now=None):
         except Exception as e:
             errors.append(str(e))
     return purged, errors
+
+
+def due_reply_reminders(days=7, today=None):
+    """مراسلات تتطلب ردًا: المتأخرة والتي يحل أجلها خلال الأيام القادمة."""
+    start = today or date.today()
+    limit = (start + timedelta(days=days)).isoformat()
+    with db() as c:
+        return c.execute(
+            f"""SELECT m.*, s.name AS sender, s.category AS cat, d.name AS dept
+                FROM mail m JOIN senders s ON s.id=m.sender_id
+                LEFT JOIN departments d ON d.id=m.dept_id
+                WHERE {ACTIVE_MAIL_SQL} AND m.reply_status='need'
+                  AND TRIM(COALESCE(m.due_date,''))<>'' AND m.due_date<=?
+                ORDER BY m.due_date, m.seq""", (limit,)).fetchall()

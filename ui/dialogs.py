@@ -3,15 +3,16 @@
 """
 
 import difflib
-from datetime import date
+from datetime import date, datetime
 
-from PyQt5.QtCore import QDate, QLocale, QSize, Qt
+from PyQt5.QtCore import QDate, QLocale, QSize, Qt, pyqtSignal
 from PyQt5.QtGui import QIcon, QKeySequence, QPixmap, QTransform
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDateEdit, QDialog,
     QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListView,
     QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton,
-    QRadioButton, QShortcut, QSpinBox, QToolButton, QVBoxLayout, QWidget
+    QHeaderView, QRadioButton, QShortcut, QSpinBox, QTableWidget,
+    QTableWidgetItem, QToolButton, QVBoxLayout, QWidget
 )
 
 from config import CATEGORIES, IMPORTANCE, REPLY
@@ -548,3 +549,114 @@ class PageViewerDialog(QDialog):
         super().resizeEvent(event)
         if hasattr(self, "_pix"):
             self._render()
+
+
+class DailyWelcomeDialog(QDialog):
+    """نافذة أول فتح في اليوم: تحية متغيرة وتذكير بآجال الرد القريبة."""
+
+    open_requested = pyqtSignal(int)
+
+    GREETINGS = (
+        "طاب يومك، وبالتوفيق في عملك.",
+        "يوم موفق وإنجاز طيب.",
+        "أهلًا بك، نتمنى لك يومًا هادئًا ومنظمًا.",
+        "بداية موفقة ليوم جديد.",
+        "نتمنى لك يومًا مثمرًا وخفيفًا.",
+        "أهلًا وسهلًا.",
+        "يوم سعيد وعمل موفق بإذن الله.",
+    )
+
+    def __init__(self, parent, reminders, now=None):
+        super().__init__(parent)
+        self.reminders = list(reminders)
+        now = now or datetime.now()
+        self.setWindowTitle("تذكير اليوم")
+        self.setMinimumSize(760, 430)
+        lay = QVBoxLayout(self)
+
+        if now.hour < 12:
+            greeting = "صباح الخير"
+        elif now.hour < 18:
+            greeting = "طاب يومك"
+        else:
+            greeting = "مساء الخير"
+        phrase = self.GREETINGS[now.date().toordinal() % len(self.GREETINGS)]
+        self.lbl_greeting = QLabel(f"{greeting}، {phrase}")
+        self.lbl_greeting.setStyleSheet(
+            "font-size:20px;font-weight:bold;color:#3C3489;")
+        self.lbl_greeting.setWordWrap(True)
+        lay.addWidget(self.lbl_greeting)
+
+        if self.reminders:
+            self.lbl_summary = QLabel(
+                f"لديك {len(self.reminders)} مراسلة تتطلب ردًا، "
+                "متأخرة أو يحل أجلها خلال 7 أيام:")
+        else:
+            self.lbl_summary = QLabel(
+                "لا توجد مراسلات متأخرة أو يحل أجل ردها خلال 7 أيام.")
+        self.lbl_summary.setObjectName("sub")
+        self.lbl_summary.setWordWrap(True)
+        lay.addWidget(self.lbl_summary)
+
+        self.table = QTableWidget()
+        self.table.setLayoutDirection(Qt.RightToLeft)
+        self.table.setColumnCount(5)
+        self.table.setHorizontalHeaderLabels(
+            ["الرقم", "الجهة المرسلة", "الموضوع", "آخر أجل للرد", "الحالة"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        for column, width in ((0, 90), (1, 190), (3, 125), (4, 125)):
+            self.table.setColumnWidth(column, width)
+        self.table.setRowCount(len(self.reminders))
+        today = now.date()
+        for r, m in enumerate(self.reminders):
+            try:
+                delta = (date.fromisoformat(m["due_date"]) - today).days
+            except (TypeError, ValueError):
+                delta = 0
+            if delta < 0:
+                status = f"متأخرة {abs(delta)} يوم"
+            elif delta == 0:
+                status = "اليوم"
+            elif delta == 1:
+                status = "غدًا"
+            else:
+                status = f"بعد {delta} أيام"
+            values = [f"{m['seq']}/{m['year']}", m["sender"], m["subject"],
+                      m["due_date"], status]
+            for c, value in enumerate(values):
+                it = QTableWidgetItem(str(value or "—"))
+                it.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                if c == 4 and delta <= 0:
+                    it.setForeground(Qt.red)
+                self.table.setItem(r, c, it)
+            self.table.item(r, 0).setData(Qt.UserRole, m["id"])
+        if self.reminders:
+            self.table.setCurrentCell(0, 0)
+        self.table.doubleClicked.connect(lambda _index: self._open_selected())
+        lay.addWidget(self.table, 1)
+
+        buttons = QHBoxLayout()
+        self.b_open = QPushButton("فتح المراسلة")
+        self.b_open.setIcon(make_nav_icon("open"))
+        self.b_open.setIconSize(QSize(20, 20))
+        self.b_open.setObjectName("primary")
+        self.b_open.setEnabled(bool(self.reminders))
+        self.b_open.clicked.connect(self._open_selected)
+        b_close = QPushButton("إغلاق")
+        b_close.clicked.connect(self.accept)
+        buttons.addWidget(self.b_open)
+        buttons.addStretch()
+        buttons.addWidget(b_close)
+        lay.addLayout(buttons)
+
+    def _open_selected(self):
+        row = self.table.currentRow()
+        if row < 0 or row >= len(self.reminders):
+            return
+        mail_id = self.table.item(row, 0).data(Qt.UserRole)
+        self.accept()
+        self.open_requested.emit(int(mail_id))
