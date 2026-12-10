@@ -71,7 +71,9 @@ def _run_tesseract(exe, path, psm):
     tessdata = os.path.join(os.path.dirname(os.path.abspath(exe)), "tessdata")
     if os.path.isdir(tessdata):
         cmd += ["--tessdata-dir", tessdata]
-    out = subprocess.run(cmd, capture_output=True, timeout=180)
+    out = subprocess.run(
+        cmd, capture_output=True, timeout=180,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if out.returncode != 0:
         raise RuntimeError(out.stderr.decode("utf-8", "replace").strip()
                            or "فشل OCR")
