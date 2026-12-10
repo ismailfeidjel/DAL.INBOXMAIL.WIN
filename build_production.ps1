@@ -35,6 +35,16 @@ if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
 $configPath = ".\config.py"
 $originalConfig = Get-Content $configPath -Raw
 try {
+    # Smoke test first, with the simulated scanner: it scans feeder + glass
+    # pages, so it must never drive the real scanner during the build.
+    $testConfig = $originalConfig `
+        -replace "(?m)^SIMULATE_SCANNER\s*=.*$", "SIMULATE_SCANNER = True"
+    Set-Content $configPath $testConfig -Encoding UTF8
+
+    Write-Host "Running smoke test (simulated scanner) ..."
+    & $python tests\smoke_test.py
+    if ($LASTEXITCODE -ne 0) { throw "Smoke test failed. EXE was not built." }
+
     # Production settings only inside the built EXE; restore config.py afterwards.
     $productionConfig = $originalConfig `
         -replace "(?m)^USE_D_DRIVE\s*=.*$", "USE_D_DRIVE  = True" `
@@ -42,10 +52,6 @@ try {
         -replace "(?m)^SEED_SAMPLE\s*=.*$", "SEED_SAMPLE  = False" `
         -replace "(?m)^INTERNAL_PDF_READER\s*=.*$", "INTERNAL_PDF_READER = False"
     Set-Content $configPath $productionConfig -Encoding UTF8
-
-    Write-Host "Running smoke test ..."
-    & $python tests\smoke_test.py
-    if ($LASTEXITCODE -ne 0) { throw "Smoke test failed. EXE was not built." }
 
     Write-Host "Building EXE ..."
     & $python -m PyInstaller --noconfirm --clean --windowed `

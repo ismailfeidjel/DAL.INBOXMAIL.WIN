@@ -3,6 +3,7 @@
 """
 
 import os
+import sys
 
 
 APP_NAME     = "FEIDJEL ISMAIL"          # اسم البرنامج (يُستعمل لاحقًا في الختم)
@@ -11,7 +12,11 @@ SIMULATE_SCANNER = False                 # True = ماسح وهمي لتجربة
 SEED_SAMPLE  = True                      # True = أضف بيانات تجريبية عند أول تشغيل
 INTERNAL_PDF_READER = False              # False = افتح PDF خارجيًا بدل القارئ الداخلي
 D_ROOT       = r"D:\البريد الوارد"
-SCRIPT_DIR   = os.path.dirname(os.path.abspath(__file__))
+# داخل EXE (PyInstaller) يكون __file__ داخل _internal؛ نستعمل مجلد EXE نفسه
+# حتى يبقى config.json بجانب البرنامج ولا يضيع عند استبدال مجلد dist.
+SCRIPT_DIR   = (os.path.dirname(os.path.abspath(sys.executable))
+                if getattr(sys, "frozen", False)
+                else os.path.dirname(os.path.abspath(__file__)))
 LOCAL_ROOT   = os.path.join(SCRIPT_DIR, "بريد_وارد_تجريبي")
 SCAN_DEFAULTS = {"glass": (200, "Gray"), "feeder": (200, "Gray")}   # الدقة واللون الافتراضيان
 CATEGORIES  = ["وزارة", "دوائر", "بلديات", "مديريات", "ولايات", "مؤسسات", "أخرى"]
