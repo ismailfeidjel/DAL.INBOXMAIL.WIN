@@ -25,6 +25,13 @@ def choose_root():
     if not USE_D_DRIVE:
         return LOCAL_ROOT
     if os.path.isdir("D:\\"):
+        # نقل المجلد القديم ذي الاسم العربي إلى الاسم الجديد مرة واحدة.
+        old_root = r"D:\البريد الوارد"
+        if os.path.isdir(old_root) and not os.path.exists(D_ROOT):
+            try:
+                os.rename(old_root, D_ROOT)
+            except OSError:
+                return old_root
         return D_ROOT
     cfg = os.path.join(SCRIPT_DIR, "config.json")
     try:
@@ -39,7 +46,7 @@ def choose_root():
     d = QFileDialog.getExistingDirectory(None, "اختر المجلد الرئيسي")
     if not d:
         sys.exit(0)
-    r = os.path.join(d, "البريد الوارد")
+    r = os.path.join(d, "DAL INBOX")
     with open(cfg, "w", encoding="utf-8") as f:
         json.dump({"root": r}, f, ensure_ascii=False)
     return r

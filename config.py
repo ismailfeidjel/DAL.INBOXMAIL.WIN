@@ -11,7 +11,7 @@ USE_D_DRIVE  = getattr(sys, "frozen", False)  # EXE = D drive, source = trial fo
 SIMULATE_SCANNER = os.environ.get("ING_DAL_SIMULATE") == "1"
 SEED_SAMPLE  = not getattr(sys, "frozen", False)  # sample data only from source
 INTERNAL_PDF_READER = False              # False = افتح PDF خارجيًا بدل القارئ الداخلي
-D_ROOT       = r"D:\البريد الوارد"
+D_ROOT       = r"D:\DAL INBOX"
 # داخل EXE (PyInstaller) يكون __file__ داخل _internal؛ نستعمل مجلد EXE نفسه
 # حتى يبقى config.json بجانب البرنامج ولا يضيع عند استبدال مجلد dist.
 SCRIPT_DIR   = (os.path.dirname(os.path.abspath(sys.executable))

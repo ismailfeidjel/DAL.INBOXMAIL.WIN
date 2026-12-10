@@ -4,7 +4,7 @@
 
 - Windows PC
 - Python 3.12 (64-bit) with the `py` launcher — needed only to build the EXE
-- A `D:` drive for the data folder `D:\البريد الوارد`
+- A `D:` drive for the data folder `D:\DAL INBOX`
 
 ## Build
 
@@ -57,6 +57,6 @@ For a desktop shortcut, point it to `<project folder>\.venv\Scripts\pythonw.exe 
 
 ## Notes
 
-- Data is created in `D:\البريد الوارد`.
+- Data is created in `D:\DAL INBOX`.
 - Python is not needed to run the program after building.
-- Back up the whole `D:\البريد الوارد` folder regularly; the app's own backup covers the database only.
+- Back up the whole `D:\DAL INBOX` folder regularly; the app's own backup covers the database only.
