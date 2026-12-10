@@ -60,6 +60,8 @@ class _OcrQueueWorker(QThread):
     def run(self):
         done = 0
         for row in pending_ocr():
+            if getattr(self, "_stop", False):
+                break
             path = full_path(row["rel_path"])
             if not os.path.exists(path):
                 set_ocr_result(row["id"], "", "missing")
@@ -1581,7 +1583,17 @@ class MainWindow(QMainWindow):
         self._scan_saved_count = getattr(self, "_scan_saved_count", 0) + 1
         self._refresh_all(mail_id or self.current_id)
 
+    def closeEvent(self, event):
+        worker = getattr(self, "_ocr_worker", None)
+        if worker is not None and worker.isRunning():
+            worker._stop = True
+            worker.wait(5000)
+        super().closeEvent(event)
+
     def _start_ocr_queue(self):
+        # لا OCR خلفي أثناء اختبار الدخان/المحاكاة حتى لا يبقى خيط يعمل عند الخروج.
+        if os.environ.get("ING_DAL_SIMULATE") == "1":
+            return
         worker = getattr(self, "_ocr_worker", None)
         if worker is not None and worker.isRunning():
             return
