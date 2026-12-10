@@ -66,9 +66,12 @@ def _preprocess(path):
 
 
 def _run_tesseract(exe, path, psm):
-    out = subprocess.run(
-        [exe, path, "stdout", "-l", "ara+fra", "--psm", str(psm)],
-        capture_output=True, timeout=180)
+    cmd = [exe, path, "stdout", "-l", "ara+fra", "--psm", str(psm)]
+    # النسخة المدمجة تحمل بيانات اللغات بجانبها؛ دون هذا لا يجدها Tesseract.
+    tessdata = os.path.join(os.path.dirname(os.path.abspath(exe)), "tessdata")
+    if os.path.isdir(tessdata):
+        cmd += ["--tessdata-dir", tessdata]
+    out = subprocess.run(cmd, capture_output=True, timeout=180)
     if out.returncode != 0:
         raise RuntimeError(out.stderr.decode("utf-8", "replace").strip()
                            or "فشل OCR")
