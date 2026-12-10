@@ -31,6 +31,30 @@
 2. Run `ING_DAL.exe` inside it.
 3. Optionally, create a desktop shortcut to `ING_DAL.exe`.
 
+## Alternative: run directly with Python (no PyInstaller)
+
+In the project folder, open PowerShell and run:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Edit `config.py`:
+
+```python
+USE_D_DRIVE = True
+SEED_SAMPLE = False
+```
+
+Start the program:
+
+```powershell
+.\.venv\Scripts\pythonw.exe main.py
+```
+
+For a desktop shortcut, point it to `<project folder>\.venv\Scripts\pythonw.exe main.py` with "Start in" set to the project folder.
+
 ## Notes
 
 - Data is created in `D:\البريد الوارد`.
