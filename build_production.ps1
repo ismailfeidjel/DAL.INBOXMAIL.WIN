@@ -5,7 +5,7 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-foreach ($file in @("main.py", "config.py", "patch_config.py", "requirements.txt", "app.ico")) {
+foreach ($file in @("main.py", "config.py", "requirements.txt", "app.ico")) {
     if (-not (Test-Path ".\$file")) {
         throw "$file not found. Put this script and app.ico in the project root."
     }
@@ -49,41 +49,28 @@ if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed." }
 & $python -m pip install -r requirements.txt pyinstaller
 if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
 
-$configPath = ".\config.py"
-$configBackup = ".\config.py.buildbak"
-# Patch config.py as raw bytes through Python, never through PowerShell
-# text cmdlets: Windows PowerShell 5.1 corrupts the Arabic in config.py
-# when it reads/writes the file as text. Byte patching touches only the
-# ASCII setting lines and leaves every Arabic byte unchanged.
-Copy-Item $configPath $configBackup -Force
+# No config patching: config.py detects the frozen EXE itself
+# (D drive + no sample data), and the smoke test enables the
+# simulated scanner through an environment variable.
+$env:ING_DAL_SIMULATE = "1"
 try {
-    # Smoke test first, with the simulated scanner: it scans feeder + glass
-    # pages, so it must never drive the real scanner during the build.
-    & $python patch_config.py smoke
-    if ($LASTEXITCODE -ne 0) { throw "Could not patch config.py for the smoke test." }
-
     Write-Host "Running smoke test (simulated scanner) ..."
     & $python tests\smoke_test.py
     if ($LASTEXITCODE -ne 0) { throw "Smoke test failed. EXE was not built." }
-
-    # Production settings only inside the built EXE; restore config.py afterwards.
-    Copy-Item $configBackup $configPath -Force
-    & $python patch_config.py production
-    if ($LASTEXITCODE -ne 0) { throw "Could not patch config.py for production." }
-
-    Write-Host "Building EXE ..."
-    & $python -m PyInstaller --noconfirm --clean --windowed `
-        --name "ING_DAL" `
-        --icon "app.ico" `
-        --hidden-import fitz `
-        --hidden-import openpyxl `
-        --hidden-import win32com.client `
-        main.py
-    if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed." }
 }
 finally {
-    Move-Item $configBackup $configPath -Force
+    Remove-Item Env:ING_DAL_SIMULATE -ErrorAction SilentlyContinue
 }
+
+Write-Host "Building EXE ..."
+& $python -m PyInstaller --noconfirm --clean --windowed `
+    --name "ING_DAL" `
+    --icon "app.ico" `
+    --hidden-import fitz `
+    --hidden-import openpyxl `
+    --hidden-import win32com.client `
+    main.py
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed." }
 
 $exe = Join-Path $PSScriptRoot "dist\ING_DAL\ING_DAL.exe"
 if (-not (Test-Path $exe)) { throw "Build finished but the EXE was not found: $exe" }

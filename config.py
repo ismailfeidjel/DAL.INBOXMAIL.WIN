@@ -7,9 +7,9 @@ import sys
 
 
 APP_NAME     = "FEIDJEL ISMAIL"          # اسم البرنامج (يُستعمل لاحقًا في الختم)
-USE_D_DRIVE  = False                     # True = استعمل D:\البريد الوارد (بعد انتهاء التجارب)
-SIMULATE_SCANNER = False                 # True = ماسح وهمي لتجربة الواجهة بلا جهاز
-SEED_SAMPLE  = True                      # True = أضف بيانات تجريبية عند أول تشغيل
+USE_D_DRIVE  = getattr(sys, "frozen", False)  # EXE = D drive, source = trial folder
+SIMULATE_SCANNER = os.environ.get("ING_DAL_SIMULATE") == "1"
+SEED_SAMPLE  = not getattr(sys, "frozen", False)  # sample data only from source
 INTERNAL_PDF_READER = False              # False = افتح PDF خارجيًا بدل القارئ الداخلي
 D_ROOT       = r"D:\البريد الوارد"
 # داخل EXE (PyInstaller) يكون __file__ داخل _internal؛ نستعمل مجلد EXE نفسه
