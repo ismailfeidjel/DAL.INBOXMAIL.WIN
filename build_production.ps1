@@ -62,14 +62,33 @@ finally {
     Remove-Item Env:ING_DAL_SIMULATE -ErrorAction SilentlyContinue
 }
 
+# Bundle Tesseract (exe + DLLs + ara/fra/eng/osd data) inside the EXE
+# folder when it is installed on this build PC, so the production PC
+# needs no separate Tesseract install.
+$pyinstallerArgs = @("--noconfirm", "--clean", "--windowed",
+    "--name", "ING_DAL", "--icon", "app.ico",
+    "--hidden-import", "fitz", "--hidden-import", "openpyxl",
+    "--hidden-import", "win32com.client")
+$tessDir = "C:\Program Files\Tesseract-OCR"
+if (Test-Path "$tessDir\tesseract.exe") {
+    $stage = Join-Path $PSScriptRoot "build_tesseract"
+    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+    New-Item -ItemType Directory -Path "$stage\tessdata" | Out-Null
+    Copy-Item "$tessDir\tesseract.exe" $stage
+    Copy-Item "$tessDir\*.dll" $stage -ErrorAction SilentlyContinue
+    foreach ($lang in @("ara", "fra", "eng", "osd")) {
+        $data = "$tessDir\tessdata\$lang.traineddata"
+        if (Test-Path $data) { Copy-Item $data "$stage\tessdata" }
+        else { Write-Host "WARNING: $lang.traineddata missing, OCR language unavailable." }
+    }
+    $pyinstallerArgs += @("--add-data", "$stage;tesseract")
+    Write-Host "Bundling Tesseract from $tessDir"
+} else {
+    Write-Host "WARNING: Tesseract not found on this PC; EXE will need it installed separately."
+}
+
 Write-Host "Building EXE ..."
-& $python -m PyInstaller --noconfirm --clean --windowed `
-    --name "ING_DAL" `
-    --icon "app.ico" `
-    --hidden-import fitz `
-    --hidden-import openpyxl `
-    --hidden-import win32com.client `
-    main.py
+& $python -m PyInstaller @pyinstallerArgs main.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed." }
 
 $exe = Join-Path $PSScriptRoot "dist\ING_DAL\ING_DAL.exe"

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from deps import FITZ_OK, fitz
@@ -20,6 +21,15 @@ MONTHS = {
 
 
 def tesseract_path():
+    # Bundled copy inside the EXE (PyInstaller _internal/tesseract) first.
+    bases = [getattr(sys, "_MEIPASS", ""),
+             os.path.dirname(os.path.abspath(sys.executable)),
+             os.path.dirname(os.path.abspath(__file__))]
+    for base in bases:
+        if base:
+            cand = os.path.join(base, "tesseract", "tesseract.exe")
+            if os.path.exists(cand):
+                return cand
     found = shutil.which("tesseract")
     if found:
         return found
