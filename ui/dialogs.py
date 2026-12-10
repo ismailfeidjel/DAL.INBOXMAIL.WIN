@@ -416,7 +416,11 @@ class MailDialog(QDialog):
         if fields.get("importance"):
             self.cmb_imp.setCurrentText(fields["importance"])
         if not fields.get("subject"):
-            QMessageBox.information(self, "OCR", "لم يُعثر على سطر «الموضوع» في النص المستخرج.")
+            excerpt = (text or "").strip()[:600] or "(نص فارغ)"
+            QMessageBox.information(
+                self, "OCR",
+                "لم يُعثر على سطر «الموضوع». بداية النص المستخرج:\n\n"
+                + excerpt)
 
     def _ocr_failed(self, message):
         self.b_ocr.setEnabled(True)

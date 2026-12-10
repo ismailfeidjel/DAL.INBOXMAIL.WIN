@@ -44,18 +44,54 @@ def ocr_available():
     return tesseract_path() is not None
 
 
-def _ocr_image(path):
-    exe = tesseract_path()
-    if not exe:
-        raise RuntimeError(
-            "Tesseract غير مثبت. ثبّته مع اللغتين العربية والفرنسية ثم أعد المحاولة.")
+def _preprocess(path):
+    """تكبير الصورة الصغيرة وتحسين تباينها قبل OCR؛ يرجع مسارًا مؤقتًا أو None."""
+    try:
+        from PIL import Image, ImageOps
+    except Exception:
+        return None
+    try:
+        img = Image.open(path).convert("L")
+    except Exception:
+        return None
+    if img.width < 2400:
+        scale = max(2, 2400 // max(1, img.width))
+        img = img.resize((img.width * scale, img.height * scale),
+                         Image.LANCZOS)
+    img = ImageOps.autocontrast(img)
+    fd, tmp = tempfile.mkstemp(suffix=".png")
+    os.close(fd)
+    img.save(tmp)
+    return tmp
+
+
+def _run_tesseract(exe, path, psm):
     out = subprocess.run(
-        [exe, path, "stdout", "-l", "ara+fra", "--psm", "6"],
+        [exe, path, "stdout", "-l", "ara+fra", "--psm", str(psm)],
         capture_output=True, timeout=180)
     if out.returncode != 0:
         raise RuntimeError(out.stderr.decode("utf-8", "replace").strip()
                            or "فشل OCR")
     return out.stdout.decode("utf-8", "replace").strip()
+
+
+def _ocr_image(path):
+    exe = tesseract_path()
+    if not exe:
+        raise RuntimeError(
+            "Tesseract غير مثبت. ثبّته مع اللغتين العربية والفرنسية ثم أعد المحاولة.")
+    tmp = _preprocess(path)
+    try:
+        text = _run_tesseract(exe, tmp or path, 6)
+        # إن لم يظهر سطر موضوع، جرّب تقسيم صفحة مختلفًا قبل الاستسلام.
+        if not extract_fields(text).get("subject"):
+            alt = _run_tesseract(exe, tmp or path, 4)
+            if extract_fields(alt).get("subject") or len(alt) > len(text):
+                text = alt
+        return text
+    finally:
+        if tmp:
+            os.remove(tmp)
 
 
 def ocr_file(path, rotation=0):
