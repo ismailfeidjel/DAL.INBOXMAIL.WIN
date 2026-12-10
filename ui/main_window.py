@@ -34,12 +34,13 @@ from database import db, get_setting, set_setting
 from paths import archive_disk_info, format_bytes, full_path, open_path, unique_rel
 from pdf_tools import IMPORT_EXTENSIONS, import_file_info, make_import_writer
 from repository import (
-    create_mail, current_year_counts, get_mail, query_mails, update_mail
+    create_mail, current_year_counts, get_mail, purge_expired_trash, query_mails,
+    restore_mail, trash_mail, update_mail
 )
 from security import check_password, set_password
 from ui.dialogs import MailDialog
 from ui.icons import make_nav_icon
-from ui.pages import DeptsPage, SendersPage, SettingsPage, StatsPage
+from ui.pages import DeptsPage, SendersPage, SettingsPage, StatsPage, TrashPage
 from ui.scan_dialog import ScanDialog
 from ui.styles import STYLE
 from ui.widgets import (
@@ -96,6 +97,8 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self.senders_page.changed.connect(self._after_lookup_change)
         self.depts_page.changed.connect(self._after_lookup_change)
+        self.trash_page.changed.connect(self._after_lookup_change)
+        purge_expired_trash()
         self.status = self.statusBar()
         self._set_backup_msg(last_backup)
         self._reload_filters()
@@ -218,6 +221,7 @@ class MainWindow(QMainWindow):
         nav_button("page:2", "إدارة المصالح", "depts", page=True)
         nav_button("page:3", "الإحصائيات", "stats", page=True)
         nav_button("page:4", "الإعدادات", "settings", page=True)
+        nav_button("page:5", "المحذوفات", "delete", page=True)
         self._nav_current = "cat:"
         main_col.addWidget(tb)
 
@@ -482,8 +486,10 @@ class MainWindow(QMainWindow):
 
         self.senders_page, self.depts_page, self.stats_page = SendersPage(), DeptsPage(), StatsPage()
         self.settings_page = SettingsPage()
+        self.trash_page = TrashPage()
         self.settings_page.password_requested.connect(self._change_password)
-        for p in (self.senders_page, self.depts_page, self.stats_page, self.settings_page):
+        for p in (self.senders_page, self.depts_page, self.stats_page,
+                  self.settings_page, self.trash_page):
             w = QWidget()
             wl = QVBoxLayout(w)
             if p is self.settings_page:
@@ -949,7 +955,7 @@ class MainWindow(QMainWindow):
             idx = int(d[5:])
             self.stack.setCurrentIndex(idx)
             {1: self.senders_page, 2: self.depts_page, 3: self.stats_page,
-             4: self.settings_page}[idx].refresh()
+             4: self.settings_page, 5: self.trash_page}[idx].refresh()
 
     def _on_child_tab(self, i):
         if i < 0 or self._building_child:
@@ -962,7 +968,9 @@ class MainWindow(QMainWindow):
 
     def _reload_filters(self):
         with db() as c:
-            years = [r["year"] for r in c.execute("SELECT DISTINCT year FROM mail ORDER BY year DESC")]
+            years = [r["year"] for r in c.execute(
+                "SELECT DISTINCT year FROM mail "
+                "WHERE deleted_at IS NULL OR deleted_at='' ORDER BY year DESC")]
             sender_ids = {r["id"] for r in c.execute("SELECT id FROM senders")}
         self.sender_filter_ids &= sender_ids
         self.reply_filter_statuses &= set(REPLY)
@@ -1038,13 +1046,21 @@ class MainWindow(QMainWindow):
         if column == self.SENDER_COL:
             _total, _by_cat, by_sender = current_year_counts()
             with db() as c:
+                usage = ("LEFT JOIN mail m ON m.sender_id=s.id "
+                         "AND (m.deleted_at IS NULL OR m.deleted_at='') ")
                 if self.cat:
                     rows = c.execute(
-                        "SELECT id,name FROM senders WHERE category=? ORDER BY name",
+                        "SELECT s.id,s.name,COUNT(m.id) AS usage_count FROM senders s "
+                        + usage +
+                        "WHERE s.category=? GROUP BY s.id,s.name "
+                        "ORDER BY usage_count DESC,s.name COLLATE NOCASE",
                         (self.cat,)).fetchall()
                 else:
                     rows = c.execute(
-                        "SELECT id,name FROM senders ORDER BY category,name").fetchall()
+                        "SELECT s.id,s.name,COUNT(m.id) AS usage_count FROM senders s "
+                        + usage +
+                        "GROUP BY s.id,s.name "
+                        "ORDER BY usage_count DESC,s.name COLLATE NOCASE").fetchall()
             options = [(r["id"], f"{r['name']} ({by_sender.get(r['id'], 0)})")
                        for r in rows]
             selected = self.sender_filter_ids or {value for value, _ in options}
@@ -1503,14 +1519,39 @@ class MainWindow(QMainWindow):
         self._refresh_all(mid)
         self.show_toast("تمت إضافة المراسلة.")
 
+    def _rescan_current_file(self, mail_id):
+        """يعيد مسح ملف مراسلة موجودة من نافذة التعديل ويستبدل PDF عند الحفظ."""
+        m = get_mail(mail_id)
+        if not m:
+            return False
+        if m["importance"] == "سري" and not self._require_unlock():
+            return False
+        if not PIL_OK:
+            QMessageBox.warning(self, "Pillow غير مثبت", "شغّل في الطرفية:\npip install Pillow")
+            return False
+        saved = []
+        d = ScanDialog(self, replace_mail=m)
+        d.mail_saved.connect(saved.append)
+        d.exec_()
+        if saved:
+            self._refresh_all(mail_id)
+            self.show_toast("تمت إعادة مسح الملف.")
+            return True
+        return False
+
     def _edit_current(self):
         if not self.current_id:
             return
-        d = MailDialog(self, get_mail(self.current_id))
+        mail_id = self.current_id
+        d = MailDialog(
+            self, get_mail(mail_id),
+            on_rescan=lambda: self._rescan_current_file(mail_id))
         if d.exec_() != QDialog.Accepted:
+            if getattr(d, "rescanned", False):
+                self._refresh_all(mail_id)
             return
         try:
-            update_mail(self.current_id, d.values())
+            update_mail(mail_id, d.values())
         except PermissionError:
             QMessageBox.warning(self, "الملف مفتوح",
                                 "تعذّر نقل أو إعادة تسمية الملف لأنه مفتوح في برنامج آخر.\n"
@@ -1519,7 +1560,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "خطأ", f"تعذّر التعديل:\n{e}")
             return
-        self._refresh_all(self.current_id)
+        self._refresh_all(mail_id)
         self.show_toast("تم حفظ التعديلات.")
 
     def _delete_current(self):
@@ -1528,88 +1569,40 @@ class MainWindow(QMainWindow):
         if not self.current_id:
             return
         m = get_mail(self.current_id)
+        if not m:
+            return
         if QMessageBox.question(
                 self, "تأكيد الحذف",
-                f"حذف المراسلة {m['seq']}/{m['year']}؟\n"
-                "سيُنقل ملف PDF إلى مجلد «المحذوفات»، ويمكن التراجع بـ Ctrl+Z من الجدول.\n"
+                f"نقل المراسلة {m['seq']}/{m['year']} إلى سلة المحذوفات؟\n"
+                "يمكن استعادتها خلال 30 يومًا، أو التراجع فورًا بـ Ctrl+Z من الجدول.\n"
                 "لن يُعاد استخدام رقمها.", QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No) != QMessageBox.Yes:
             return
-        path = full_path(m["rel_path"])
-        trash_path = ""
-        if os.path.exists(path):
-            trash_dir = os.path.join(paths.ROOT, "المحذوفات")
-            os.makedirs(trash_dir, exist_ok=True)
-            trash_path = os.path.join(
-                trash_dir, f"{m['seq']}-{m['year']}-{os.path.basename(path)}")
-            base, ext = os.path.splitext(trash_path)
-            n = 2
-            while os.path.exists(trash_path):
-                trash_path = f"{base}_{n}{ext}"
-                n += 1
-            try:
-                shutil.move(path, trash_path)
-            except OSError as e:
-                QMessageBox.warning(self, "تعذّر حذف الملف", str(e))
-                return
-        record = {key: m[key] for key in m.keys()
-                  if key not in ("sender", "cat", "dept")}
         try:
-            with db() as c:
-                c.execute("DELETE FROM mail WHERE id=?", (m["id"],))
+            trash_mail(m["id"])
         except Exception as e:
-            if trash_path and os.path.exists(trash_path):
-                try:
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-                    shutil.move(trash_path, path)
-                except OSError:
-                    pass
-            QMessageBox.critical(self, "تعذّر الحذف", str(e))
+            QMessageBox.warning(self, "تعذّر الحذف", str(e))
             return
-        self._deleted_stack.append((record, trash_path))
+        self._deleted_stack.append(m["id"])
         self._refresh_all(None)
-        self.show_toast("تم الحذف. اضغط Ctrl+Z داخل الجدول للتراجع.", 6000)
+        self.trash_page.refresh()
+        self.show_toast(
+            "نُقلت إلى سلة المحذوفات. اضغط Ctrl+Z داخل الجدول للتراجع.", 6000)
 
     def _undo_delete(self):
-        if not self._deleted_stack:
-            return
-        record, trash_path = self._deleted_stack[-1]
-        rel = record["rel_path"]
-        path = full_path(rel)
-        restored_path = ""
-        if trash_path and os.path.exists(trash_path):
-            if os.path.exists(path):
-                rel = unique_rel(rel)
-                path = full_path(rel)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+        while self._deleted_stack:
+            mail_id = self._deleted_stack[-1]
             try:
-                shutil.move(trash_path, path)
-                restored_path = path
-            except OSError as e:
+                restored = restore_mail(mail_id)
+            except Exception as e:
                 QMessageBox.warning(self, "تعذّر التراجع", str(e))
                 return
-        record = dict(record)
-        record["rel_path"] = rel
-        cols = ["id", "year", "seq", "received_date", "scan_date", "sender_id",
-                "dept_id", "subject", "importance", "reply_status", "due_date",
-                "reply_no", "reply_date", "ref_no", "ref_date", "pages",
-                "rel_path", "notes"]
-        try:
-            with db() as c:
-                c.execute(
-                    f"INSERT INTO mail({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
-                    tuple(record.get(col) for col in cols))
-        except Exception as e:
-            if restored_path and os.path.exists(restored_path) and trash_path:
-                try:
-                    shutil.move(restored_path, trash_path)
-                except OSError:
-                    pass
-            QMessageBox.critical(self, "تعذّر التراجع", str(e))
-            return
-        self._deleted_stack.pop()
-        self._refresh_all(record["id"])
-        self.show_toast("تم التراجع عن الحذف.")
+            self._deleted_stack.pop()
+            if restored and not restored["deleted_at"]:
+                self._refresh_all(mail_id)
+                self.trash_page.refresh()
+                self.show_toast("تم التراجع عن الحذف.")
+                return
 
     def _open_pdf(self, *_):
         if not self.current_id:

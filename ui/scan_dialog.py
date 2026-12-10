@@ -256,7 +256,7 @@ class ScanDialog(QDialog):
         bot.addStretch()
         self.b_undo_save = self._btn("تراجع عن آخر حفظ", self._undo_last_save, "danger", "undo")
         save_text = ("إضافة المحدد إلى المراسلة" if self.append_mail else
-                     "حفظ المحدد بدل الملف المفقود" if self.replace_mail else
+                     "حفظ المحدد بدل الملف الحالي" if self.replace_mail else
                      "حفظ المحدد كمراسلة")
         self.b_save = self._btn(save_text, self._save_selected, "primary", "save")
         self.b_undo_save.hide()

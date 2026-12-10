@@ -4,7 +4,8 @@
 
 import os
 import sqlite3
-from datetime import date
+from datetime import date, datetime, timedelta
+from math import ceil
 
 from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QPainter, QPixmap
@@ -19,7 +20,10 @@ from config import APP_NAME, MONTHS_AR, REPLY, SCAN_DEFAULTS, SEED_SAMPLE, SIMUL
 from database import db, get_setting
 from importer import import_senders, read_sender_import_file
 from paths import archive_disk_info, format_bytes, open_path, safe_name
-from repository import add_dept, add_sender, rename_sender_folder
+from repository import (
+    TRASH_DAYS, add_dept, add_sender, list_trash, permanently_delete_mail,
+    purge_expired_trash, rename_sender_folder, restore_mail
+)
 from ui.dialogs import DeptDialog, SenderDialog
 from ui.icons import make_nav_icon
 from ui.widgets import item, make_table, sel_id, show_toast
@@ -49,7 +53,8 @@ class SendersPage(QWidget):
 
     def refresh(self):
         with db() as c:
-            rows = c.execute("SELECT s.*, (SELECT COUNT(*) FROM mail WHERE sender_id=s.id) AS n "
+            rows = c.execute("SELECT s.*, (SELECT COUNT(*) FROM mail WHERE sender_id=s.id "
+                             "AND (deleted_at IS NULL OR deleted_at='')) AS n "
                              "FROM senders s ORDER BY s.category, s.name").fetchall()
         self.t.setRowCount(len(rows))
         for r, s in enumerate(rows):
@@ -187,7 +192,8 @@ class DeptsPage(QWidget):
 
     def refresh(self):
         with db() as c:
-            rows = c.execute("SELECT d.*, (SELECT COUNT(*) FROM mail WHERE dept_id=d.id) AS n "
+            rows = c.execute("SELECT d.*, (SELECT COUNT(*) FROM mail WHERE dept_id=d.id "
+                             "AND (deleted_at IS NULL OR deleted_at='')) AS n "
                              "FROM departments d ORDER BY d.name").fetchall()
         self.t.setRowCount(len(rows))
         for r, d in enumerate(rows):
@@ -266,6 +272,116 @@ class DeptsPage(QWidget):
         self._save(go)
 
 
+class TrashPage(QWidget):
+    """سلة محذوفات المراسلات: استعادة أو حذف نهائي، وتنظيف تلقائي بعد 30 يومًا."""
+
+    changed = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        lay = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        self.lbl_info = QLabel(f"تُحذف المراسلات نهائيًا بعد {TRASH_DAYS} يومًا من نقلها إلى السلة.")
+        self.lbl_info.setObjectName("sub")
+        bar.addWidget(self.lbl_info)
+        bar.addStretch()
+        for text, fn, name in [("استعادة", self.restore, "primary"),
+                               ("حذف نهائي", self.delete_forever, "danger"),
+                               ("إفراغ السلة", self.empty, "")]:
+            b = QPushButton(text)
+            if name:
+                b.setObjectName(name)
+            b.clicked.connect(fn)
+            bar.addWidget(b)
+        lay.addLayout(bar)
+        self.t = make_table(["الرقم", "الجهة المرسلة", "الموضوع", "تاريخ الحذف", "المتبقي"])
+        self.t.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        for column, width in ((0, 90), (1, 220), (3, 175), (4, 95)):
+            self.t.setColumnWidth(column, width)
+        self.t.doubleClicked.connect(self.restore)
+        lay.addWidget(self.t)
+
+    def refresh(self):
+        purge_expired_trash()
+        rows = list_trash()
+        now = datetime.now()
+        self.t.setRowCount(len(rows))
+        for r, m in enumerate(rows):
+            try:
+                deleted = datetime.fromisoformat(m["deleted_at"])
+                remaining = max(0, ceil(
+                    (deleted + timedelta(days=TRASH_DAYS) - now).total_seconds() / 86400))
+                remaining_text = f"{remaining} يوم" if remaining else "اليوم"
+                deleted_text = deleted.strftime("%Y-%m-%d %H:%M")
+            except (TypeError, ValueError):
+                deleted_text, remaining_text = m["deleted_at"] or "—", "—"
+            cells = [item(f"{m['seq']}/{m['year']}", True), item(m["sender"]),
+                     item(m["subject"]), item(deleted_text, True),
+                     item(remaining_text, True)]
+            for c, it in enumerate(cells):
+                self.t.setItem(r, c, it)
+            self.t.item(r, 0).setData(Qt.UserRole, m["id"])
+
+    def _selected(self):
+        mail_id = sel_id(self.t)
+        if mail_id is None:
+            return None
+        return next((m for m in list_trash() if m["id"] == mail_id), None)
+
+    def restore(self, *_):
+        m = self._selected()
+        if not m:
+            return
+        try:
+            restore_mail(m["id"])
+        except Exception as e:
+            QMessageBox.warning(self, "تعذّرت الاستعادة", str(e))
+            return
+        self.refresh()
+        self.changed.emit()
+        show_toast(self, f"تمت استعادة المراسلة {m['seq']}/{m['year']}.")
+
+    def delete_forever(self):
+        m = self._selected()
+        if not m:
+            return
+        if QMessageBox.question(
+                self, "حذف نهائي",
+                f"حذف المراسلة {m['seq']}/{m['year']} وملفها نهائيًا؟\nلا يمكن التراجع.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            permanently_delete_mail(m["id"])
+        except Exception as e:
+            QMessageBox.warning(self, "تعذّر الحذف النهائي", str(e))
+            return
+        self.refresh()
+        self.changed.emit()
+        show_toast(self, "تم الحذف نهائيًا.")
+
+    def empty(self):
+        rows = list_trash()
+        if not rows:
+            return
+        if QMessageBox.question(
+                self, "إفراغ السلة",
+                f"حذف {len(rows)} مراسلة وملفاتها نهائيًا؟\nلا يمكن التراجع.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        errors = []
+        for m in rows:
+            try:
+                permanently_delete_mail(m["id"])
+            except Exception as e:
+                errors.append(str(e))
+        self.refresh()
+        self.changed.emit()
+        if errors:
+            QMessageBox.warning(self, "تعذّر حذف بعض المراسلات", "\n".join(errors[:8]))
+        else:
+            show_toast(self, "تم إفراغ سلة المحذوفات.")
+
+
 class StatsPage(QWidget):
     def __init__(self):
         super().__init__()
@@ -296,7 +412,9 @@ class StatsPage(QWidget):
 
     def refresh(self):
         with db() as c:
-            years = [r["year"] for r in c.execute("SELECT DISTINCT year FROM mail ORDER BY year DESC")]
+            years = [r["year"] for r in c.execute(
+                "SELECT DISTINCT year FROM mail "
+                "WHERE deleted_at IS NULL OR deleted_at='' ORDER BY year DESC")]
         years = years or [date.today().year]
         cur = self.cmb_year.currentData()
         self.cmb_year.blockSignals(True)
@@ -314,11 +432,14 @@ class StatsPage(QWidget):
             return
         with db() as c:
             st = {r["reply_status"]: r["n"] for r in c.execute(
-                "SELECT reply_status, COUNT(*) AS n FROM mail WHERE year=? GROUP BY reply_status", (y,))}
+                "SELECT reply_status, COUNT(*) AS n FROM mail WHERE year=? "
+                "AND (deleted_at IS NULL OR deleted_at='') GROUP BY reply_status", (y,))}
             mon = {int(r["m"]): r["n"] for r in c.execute(
-                "SELECT substr(received_date,6,2) AS m, COUNT(*) AS n FROM mail WHERE year=? GROUP BY m", (y,))}
+                "SELECT substr(received_date,6,2) AS m, COUNT(*) AS n FROM mail WHERE year=? "
+                "AND (deleted_at IS NULL OR deleted_at='') GROUP BY m", (y,))}
             top = c.execute("SELECT s.name, COUNT(*) AS n FROM mail m JOIN senders s ON s.id=m.sender_id "
-                            "WHERE m.year=? GROUP BY s.id ORDER BY n DESC LIMIT 8", (y,)).fetchall()
+                            "WHERE m.year=? AND (m.deleted_at IS NULL OR m.deleted_at='') "
+                            "GROUP BY s.id ORDER BY n DESC LIMIT 8", (y,)).fetchall()
         for k in ("need", "none", "done"):
             self.lbl[k].setText(f"{REPLY[k]}\n{st.get(k, 0)}")
         mx = max(mon.values()) if mon else 1
@@ -893,7 +1014,9 @@ class SettingsPage(QWidget):
             self.stat_backup.value_label.setText("—")
         try:
             with db() as conn:
-                mails = conn.execute("SELECT COUNT(*) AS n FROM mail").fetchone()["n"]
+                mails = conn.execute(
+                    "SELECT COUNT(*) AS n FROM mail "
+                    "WHERE deleted_at IS NULL OR deleted_at=''").fetchone()["n"]
                 senders = conn.execute("SELECT COUNT(*) AS n FROM senders").fetchone()["n"]
         except Exception:
             mails, senders = 0, 0

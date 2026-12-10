@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
 
 from config import CATEGORIES, IMPORTANCE, REPLY
 from database import db
-from repository import add_sender, next_seq
+from repository import add_sender, next_seq, senders_by_usage
 from ui.icons import make_nav_icon
 from ui.widgets import opt_date, opt_val, with_clear
 
@@ -121,11 +121,14 @@ class DeptDialog(QDialog):
 class MailDialog(QDialog):
     """نموذج بيانات المراسلة: إضافة يدوية (تجريبية) أو تعديل. يُعاد استعماله مع المسح لاحقًا."""
 
-    def __init__(self, parent, row=None, scan_pages=0, prefill=None, thumbs=None):
+    def __init__(self, parent, row=None, scan_pages=0, prefill=None, thumbs=None,
+                 on_rescan=None):
         super().__init__(parent)
         self.row = row
         self.prefill = prefill
         self.scan_pages = scan_pages
+        self.on_rescan = on_rescan
+        self.rescanned = False
         self.setWindowTitle("تعديل مراسلة" if row else
                             ("بيانات المراسلة" if scan_pages
                              else "إضافة مراسلة (يدوية - تجريبية)"))
@@ -298,6 +301,20 @@ class MailDialog(QDialog):
         f.addRow("ملاحظات", self.ed_notes)
         lay.addLayout(f)
 
+        if row and on_rescan:
+            rescan_row = QHBoxLayout()
+            self.b_rescan_file = QPushButton("إعادة مسح الملف")
+            self.b_rescan_file.setIcon(make_nav_icon("rescan"))
+            self.b_rescan_file.setIconSize(QSize(20, 20))
+            self.b_rescan_file.setToolTip(
+                "مسح صفحات جديدة واستبدال ملف PDF الحالي عند حفظها في نافذة المسح")
+            self.b_rescan_file.clicked.connect(self._rescan_file)
+            self.lbl_rescan_state = QLabel("")
+            self.lbl_rescan_state.setObjectName("sub")
+            rescan_row.addWidget(self.b_rescan_file)
+            rescan_row.addWidget(self.lbl_rescan_state, 1)
+            lay.addLayout(rescan_row)
+
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Ok).setText("حفظ")
         bb.button(QDialogButtonBox.Cancel).setText("إلغاء")
@@ -318,12 +335,22 @@ class MailDialog(QDialog):
 
     def _fill_senders(self, select_id=None):
         self.cmb_sender.clear()
-        with db() as c:
-            for r in c.execute("SELECT id,name FROM senders WHERE active=1 OR id=? ORDER BY name",
-                               (select_id or -1,)):
-                self.cmb_sender.addItem(r["name"], r["id"])
+        for r in senders_by_usage(select_id):
+            self.cmb_sender.addItem(r["name"], r["id"])
         i = self.cmb_sender.findData(select_id) if select_id else -1
         self.cmb_sender.setCurrentIndex(i)
+
+    def _rescan_file(self):
+        if not self.row or not self.on_rescan:
+            return
+        if QMessageBox.question(
+                self, "إعادة مسح الملف",
+                "ستُفتح نافذة المسح. عند حفظ الصفحات المحددة فيها سيُستبدل ملف PDF الحالي فورًا، حتى لو ألغيت تعديل البيانات بعد ذلك.\nهل تتابع؟",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        if self.on_rescan():
+            self.rescanned = True
+            self.lbl_rescan_state.setText("تمت إعادة مسح الملف.")
 
     def _new_sender(self):
         d = SenderDialog(self)
@@ -388,7 +415,8 @@ class MailDialog(QDialog):
         with db() as c:
             rows = c.execute(
                 "SELECT id,seq,year,subject,received_date,ref_no FROM mail "
-                "WHERE sender_id=? AND id<>? AND TRIM(COALESCE(ref_no,''))<>''",
+                "WHERE sender_id=? AND id<>? AND TRIM(COALESCE(ref_no,''))<>'' "
+                "AND (deleted_at IS NULL OR deleted_at='')",
                 (sender_id, exclude)).fetchall()
         for r in rows:
             if "".join((r["ref_no"] or "").split()).casefold() == target:

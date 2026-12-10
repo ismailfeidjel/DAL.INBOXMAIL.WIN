@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 import unicodedata
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import paths
 from database import db
@@ -23,6 +23,9 @@ _ARABIC_REPLACEMENTS = str.maketrans({
 })
 _ARABIC_MARKS = set("ًٌٍَُِّْٰـ")
 _ARABIC_MARKS.update(chr(code) for code in range(0x6D6, 0x6EE))
+
+TRASH_DAYS = 30
+ACTIVE_MAIL_SQL = "(m.deleted_at IS NULL OR m.deleted_at='')"
 
 
 def normalize_arabic_with_map(text):
@@ -129,12 +132,14 @@ def rename_sender_folder(sender_id, old_name, new_name):
     try:
         with db() as c:
             c.execute("UPDATE senders SET folder_name=? WHERE id=?", (new_f, sender_id))
-            for r in c.execute("SELECT id, rel_path FROM mail WHERE sender_id=?",
-                               (sender_id,)).fetchall():
-                parts = re.split(r"[\\/]+", r["rel_path"])
-                if parts:
+            for r in c.execute(
+                    "SELECT id, rel_path, deleted_at, trash_original_path "
+                    "FROM mail WHERE sender_id=?", (sender_id,)).fetchall():
+                column = "trash_original_path" if r["deleted_at"] else "rel_path"
+                parts = re.split(r"[\\/]+", r[column] or "")
+                if parts and parts[0]:
                     parts[0] = new_f
-                    c.execute("UPDATE mail SET rel_path=? WHERE id=?",
+                    c.execute(f"UPDATE mail SET {column}=? WHERE id=?",
                               ("\\".join(parts), r["id"]))
     except Exception as e:
         try:
@@ -189,6 +194,8 @@ def update_mail(mail_id, v):
     """تعديل مراسلة: ينقل الملف أو يعيد تسميته عند تغيير الجهة أو الموضوع."""
     with db() as c:
         old = c.execute("SELECT * FROM mail WHERE id=?", (mail_id,)).fetchone()
+        if old is None or old["deleted_at"]:
+            raise ValueError("المراسلة غير موجودة أو موجودة في سلة المحذوفات.")
         sender = c.execute("SELECT name,folder_name FROM senders WHERE id=?",
                            (v["sender_id"],)).fetchone()
     folder_name = sender["folder_name"] or safe_name(sender["name"])
@@ -224,19 +231,21 @@ def update_mail(mail_id, v):
         raise
 
 
-def get_mail(mail_id):
+def get_mail(mail_id, include_deleted=False):
+    deleted_filter = "" if include_deleted else f" AND {ACTIVE_MAIL_SQL}"
     with db() as c:
         return c.execute(
-            """SELECT m.*, s.name AS sender, s.category AS cat, d.name AS dept FROM mail m
+            f"""SELECT m.*, s.name AS sender, s.category AS cat, d.name AS dept FROM mail m
                JOIN senders s ON s.id=m.sender_id LEFT JOIN departments d ON d.id=m.dept_id
-               WHERE m.id=?""", (mail_id,)).fetchone()
+               WHERE m.id=?{deleted_filter}""", (mail_id,)).fetchone()
 
 
 def query_mails(cat=None, year=None, month=None, reply=None, sender_id=None,
                 need_only=False, text="", date_from="", date_to="",
                 reply_statuses=None, sender_ids=None):
     sql = ("SELECT m.*, s.name AS sender, s.category AS cat, d.name AS dept FROM mail m "
-           "JOIN senders s ON s.id=m.sender_id LEFT JOIN departments d ON d.id=m.dept_id WHERE 1=1")
+           "JOIN senders s ON s.id=m.sender_id LEFT JOIN departments d ON d.id=m.dept_id "
+           f"WHERE {ACTIVE_MAIL_SQL}")
     a = []
     if cat:
         sql += " AND s.category=?"; a.append(cat)
@@ -278,7 +287,8 @@ def query_mails(cat=None, year=None, month=None, reply=None, sender_id=None,
 def need_counts():
     with db() as c:
         rows = c.execute("SELECT s.category AS cat, COUNT(*) AS n FROM mail m JOIN senders s "
-                         "ON s.id=m.sender_id WHERE m.reply_status='need' GROUP BY s.category").fetchall()
+                         "ON s.id=m.sender_id WHERE m.reply_status='need' "
+                         f"AND {ACTIVE_MAIL_SQL} GROUP BY s.category").fetchall()
     return {r["cat"]: r["n"] for r in rows}
 
 
@@ -289,9 +299,158 @@ def current_year_counts(year=None):
         rows = c.execute(
             "SELECT s.category AS cat, m.sender_id AS sender_id, COUNT(*) AS n "
             "FROM mail m JOIN senders s ON s.id=m.sender_id "
-            "WHERE m.year=? GROUP BY s.category, m.sender_id", (year,)).fetchall()
+            f"WHERE m.year=? AND {ACTIVE_MAIL_SQL} "
+            "GROUP BY s.category, m.sender_id", (year,)).fetchall()
     by_cat, by_sender = {}, {}
     for r in rows:
         by_cat[r["cat"]] = by_cat.get(r["cat"], 0) + r["n"]
         by_sender[r["sender_id"]] = r["n"]
     return sum(by_cat.values()), by_cat, by_sender
+
+
+def senders_by_usage(select_id=None):
+    """الجهات الفعّالة مرتبة بالأكثر استعمالًا، ثم بالاسم عند التساوي."""
+    with db() as c:
+        return c.execute(
+            f"""SELECT s.id, s.name, COUNT(m.id) AS usage_count
+                FROM senders s
+                LEFT JOIN mail m ON m.sender_id=s.id AND {ACTIVE_MAIL_SQL}
+                WHERE s.active=1 OR s.id=?
+                GROUP BY s.id, s.name
+                ORDER BY usage_count DESC, s.name COLLATE NOCASE""",
+            (select_id or -1,)).fetchall()
+
+
+def _mail_row(mail_id):
+    with db() as c:
+        return c.execute("SELECT * FROM mail WHERE id=?", (mail_id,)).fetchone()
+
+
+def trash_mail(mail_id, now=None):
+    """ينقل مراسلة وملفها إلى سلة المحذوفات دون حذف السجل أو إعادة رقمها."""
+    row = _mail_row(mail_id)
+    if row is None:
+        raise ValueError("المراسلة غير موجودة.")
+    if row["deleted_at"]:
+        return row
+    original_rel = row["rel_path"]
+    trash_name = f"{row['seq']}-{row['year']}-{os.path.basename(original_rel.replace('/', chr(92)))}"
+    trash_rel = unique_rel("\\".join(("المحذوفات", trash_name)))
+    source, target = full_path(original_rel), full_path(trash_rel)
+    moved = False
+    if os.path.exists(source):
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.move(source, target)
+        moved = True
+    deleted_at = (now or datetime.now()).isoformat(timespec="seconds")
+    try:
+        with db() as c:
+            c.execute(
+                "UPDATE mail SET rel_path=?, trash_original_path=?, deleted_at=? WHERE id=?",
+                (trash_rel, original_rel, deleted_at, mail_id))
+    except Exception:
+        if moved and os.path.exists(target):
+            try:
+                os.makedirs(os.path.dirname(source), exist_ok=True)
+                shutil.move(target, source)
+            except OSError:
+                pass
+        raise
+    return _mail_row(mail_id)
+
+
+def list_trash():
+    """مراسلات سلة المحذوفات، الأحدث حذفًا أولًا."""
+    with db() as c:
+        return c.execute(
+            """SELECT m.*, s.name AS sender, s.category AS cat, d.name AS dept
+               FROM mail m JOIN senders s ON s.id=m.sender_id
+               LEFT JOIN departments d ON d.id=m.dept_id
+               WHERE m.deleted_at IS NOT NULL AND m.deleted_at<>''
+               ORDER BY m.deleted_at DESC, m.id DESC""").fetchall()
+
+
+def trash_count():
+    with db() as c:
+        return c.execute(
+            "SELECT COUNT(*) AS n FROM mail "
+            "WHERE deleted_at IS NOT NULL AND deleted_at<>''").fetchone()["n"]
+
+
+def restore_mail(mail_id):
+    """يستعيد مراسلة من السلة إلى مسارها الأصلي، أو اسم فريد عند التصادم."""
+    row = _mail_row(mail_id)
+    if row is None:
+        raise ValueError("المراسلة غير موجودة.")
+    if not row["deleted_at"]:
+        return row
+    trash_rel = row["rel_path"]
+    original_rel = row["trash_original_path"] or trash_rel
+    restored_rel = unique_rel(original_rel)
+    source, target = full_path(trash_rel), full_path(restored_rel)
+    moved = False
+    if os.path.exists(source):
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.move(source, target)
+        moved = True
+    else:
+        restored_rel = original_rel
+    try:
+        with db() as c:
+            c.execute(
+                "UPDATE mail SET rel_path=?, trash_original_path='', deleted_at='' WHERE id=?",
+                (restored_rel, mail_id))
+    except Exception:
+        if moved and os.path.exists(target):
+            try:
+                os.makedirs(os.path.dirname(source), exist_ok=True)
+                shutil.move(target, source)
+            except OSError:
+                pass
+        raise
+    return _mail_row(mail_id)
+
+
+def permanently_delete_mail(mail_id):
+    """يحذف سجل مراسلة في السلة وملفها نهائيًا، مع إمكان التراجع عند فشل القاعدة."""
+    row = _mail_row(mail_id)
+    if row is None:
+        return False
+    if not row["deleted_at"]:
+        raise ValueError("لا يمكن الحذف النهائي إلا من سلة المحذوفات.")
+    path = full_path(row["rel_path"])
+    staged_path = ""
+    if os.path.exists(path):
+        staged_path = os.path.join(
+            os.path.dirname(path), f".purge_{mail_id}_{datetime.now():%Y%m%d%H%M%S%f}.pdf")
+        os.replace(path, staged_path)
+    try:
+        with db() as c:
+            c.execute("DELETE FROM mail WHERE id=? AND deleted_at<>''", (mail_id,))
+    except Exception:
+        if staged_path and os.path.exists(staged_path):
+            try:
+                os.replace(staged_path, path)
+            except OSError:
+                pass
+        raise
+    if staged_path and os.path.exists(staged_path):
+        os.remove(staged_path)
+    return True
+
+
+def purge_expired_trash(days=TRASH_DAYS, now=None):
+    """يحذف نهائيًا ما بقي في السلة أكثر من المدة المحددة. يرجع (العدد، الأخطاء)."""
+    cutoff = ((now or datetime.now()) - timedelta(days=days)).isoformat(timespec="seconds")
+    with db() as c:
+        ids = [r["id"] for r in c.execute(
+            "SELECT id FROM mail WHERE deleted_at IS NOT NULL AND deleted_at<>'' "
+            "AND deleted_at<=? ORDER BY deleted_at", (cutoff,))]
+    purged, errors = 0, []
+    for mail_id in ids:
+        try:
+            if permanently_delete_mail(mail_id):
+                purged += 1
+        except Exception as e:
+            errors.append(str(e))
+    return purged, errors
