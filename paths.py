@@ -49,9 +49,8 @@ def setup_paths(root):
     global ROOT, DB_PATH, BACKUP_DIR
     ROOT = root
     DB_PATH = os.path.join(ROOT, "data.db")
-    # في وضع التجربة المحلي تكون النسخ بجانب البيانات، وفي الوضع الحقيقي مسارها ثابت على D.
-    BACKUP_DIR = (r"D:\البريد الوارد\النسخ الاحتياطي" if USE_D_DRIVE
-                  else os.path.join(ROOT, "النسخ الاحتياطي"))
+    # النسخ الاحتياطي داخل مجلد البيانات الفعلي، حتى عند اختيار بديل عن D.
+    BACKUP_DIR = os.path.join(ROOT, "النسخ الاحتياطي")
     os.makedirs(ROOT, exist_ok=True)
 
 
