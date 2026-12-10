@@ -50,7 +50,9 @@ if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed." }
 if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
 
 $configPath = ".\config.py"
-$originalConfig = Get-Content $configPath -Raw
+# -Encoding UTF8 is required: Windows PowerShell 5.1 otherwise reads the
+# Arabic text in config.py as ANSI and writes it back corrupted (mojibake).
+$originalConfig = Get-Content $configPath -Raw -Encoding UTF8
 try {
     # Smoke test first, with the simulated scanner: it scans feeder + glass
     # pages, so it must never drive the real scanner during the build.
