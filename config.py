@@ -9,6 +9,7 @@ APP_NAME     = "FEIDJEL ISMAIL"          # اسم البرنامج (يُستعم
 USE_D_DRIVE  = False                     # True = استعمل D:\البريد الوارد (بعد انتهاء التجارب)
 SIMULATE_SCANNER = False                 # True = ماسح وهمي لتجربة الواجهة بلا جهاز
 SEED_SAMPLE  = True                      # True = أضف بيانات تجريبية عند أول تشغيل
+INTERNAL_PDF_READER = False              # False = افتح PDF خارجيًا بدل القارئ الداخلي
 D_ROOT       = r"D:\البريد الوارد"
 SCRIPT_DIR   = os.path.dirname(os.path.abspath(__file__))
 LOCAL_ROOT   = os.path.join(SCRIPT_DIR, "بريد_وارد_تجريبي")

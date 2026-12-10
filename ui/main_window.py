@@ -27,7 +27,8 @@ from deps import FITZ_OK, PIL_OK, Image, fitz
 import paths
 from assets import LOGO_B64
 from config import (
-    APP_NAME, CATEGORIES, IMP_COLORS, MISSING_COL, MONTHS_AR, NEED_BG, PLURAL,
+    APP_NAME, CATEGORIES, IMP_COLORS, INTERNAL_PDF_READER, MISSING_COL,
+    MONTHS_AR, NEED_BG, PLURAL,
     REPLY, REPLY_COLORS
 )
 from database import db, get_setting, set_setting
@@ -203,11 +204,6 @@ class MainWindow(QMainWindow):
             "استيراد ملف جاهز، أو اسحبه وأفلته، أو الصقه بـ Ctrl+V")
         b_import.clicked.connect(self._choose_import_files)
         h.addWidget(b_import)
-        b_manual = QPushButton("إضافة يدوية (تجريبي)")
-        b_manual.setIcon(make_nav_icon("add"))
-        b_manual.setIconSize(QSize(20, 20))
-        b_manual.clicked.connect(self._add_manual)
-        h.addWidget(b_manual)
         b_scan = QPushButton("مسح جديد")
         b_scan.setIcon(make_nav_icon("scan"))
         b_scan.setIconSize(QSize(20, 20))
@@ -1570,19 +1566,6 @@ class MainWindow(QMainWindow):
         self._load_table()
         self._refresh_disk_warning()
 
-    def _add_manual(self):
-        d = MailDialog(self)
-        if d.exec_() != QDialog.Accepted:
-            return
-        v = d.values()
-        try:
-            mid = create_mail(v, v["pages"])
-        except Exception as e:
-            QMessageBox.critical(self, "خطأ", f"تعذّر الحفظ:\n{e}")
-            return
-        self._refresh_all(mid)
-        self.show_toast("تمت إضافة المراسلة.")
-
     def _rescan_current_file(self, mail_id):
         """يعيد مسح ملف مراسلة موجودة من نافذة التعديل ويستبدل PDF عند الحفظ."""
         m = get_mail(mail_id)
@@ -1728,7 +1711,7 @@ class MainWindow(QMainWindow):
                 d.exec_()
                 self._refresh_all(m["id"])
             return
-        if not FITZ_OK:
+        if not INTERNAL_PDF_READER or not FITZ_OK:
             try:
                 open_path(path)
             except Exception as e:
