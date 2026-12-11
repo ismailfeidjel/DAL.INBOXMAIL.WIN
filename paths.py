@@ -34,6 +34,13 @@ def choose_root():
             root = json.load(f).get("root", "").strip()
         if root:
             READ_ONLY = True
+            if not os.path.exists(os.path.join(root, "data.db")):
+                QMessageBox.critical(
+                    None, "تعذر الاتصال",
+                    "لا يمكن الوصول إلى مجلد البيانات المشترك:\n" + root
+                    + "\n\nتأكد أن الجهاز الرئيسي مشغّل وأن المجلد "
+                      "مشارك على الشبكة، ثم أعد تشغيل البرنامج.")
+                sys.exit(1)
             return root
     except Exception:
         pass
