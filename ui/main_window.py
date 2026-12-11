@@ -106,7 +106,7 @@ class MainWindow(QMainWindow):
         self._disk_info = None
         self._restoring_columns = False
         self._pdf_readers = set()
-        self.setAcceptDrops(True)
+        self.setAcceptDrops(not paths.READ_ONLY)
         self.setWindowTitle(f"البريد الوارد — {APP_NAME}")
         self.setWindowIcon(make_app_icon())
         self.setMinimumSize(1050, 650)
@@ -125,7 +125,8 @@ class MainWindow(QMainWindow):
         self.senders_page.changed.connect(self._after_lookup_change)
         self.depts_page.changed.connect(self._after_lookup_change)
         self.trash_page.changed.connect(self._after_lookup_change)
-        purge_expired_trash()
+        if not paths.READ_ONLY:
+            purge_expired_trash()
         self.status = self.statusBar()
         self._set_backup_msg(last_backup)
         self._reload_filters()
@@ -647,6 +648,8 @@ class MainWindow(QMainWindow):
             self.lbl_drop_hint.raise_()
 
     def dragEnterEvent(self, event):
+        if paths.READ_ONLY:
+            event.ignore(); return
         if self._supported_import_files(self._dropped_files(event)):
             event.acceptProposedAction()
             self._set_drop_hint(True)
@@ -665,6 +668,8 @@ class MainWindow(QMainWindow):
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event):
+        if paths.READ_ONLY:
+            event.ignore(); return
         files = self._dropped_files(event)
         self._set_drop_hint(False)
         if self._supported_import_files(files):
@@ -728,6 +733,8 @@ class MainWindow(QMainWindow):
         return [], None
 
     def _paste_from_clipboard(self):
+        if paths.READ_ONLY:
+            return True
         try:
             files, temp_dir = self._clipboard_import_files()
         except Exception as exc:
@@ -1199,7 +1206,7 @@ class MainWindow(QMainWindow):
                 focus, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox))
             if isinstance(focus, QComboBox) and focus.isEditable():
                 editable = True
-            if not editable:
+            if not editable and not paths.READ_ONLY:
                 self._paste_from_clipboard()
                 return True
         if hasattr(self, "table") and watched is self.table.viewport():
@@ -1207,7 +1214,7 @@ class MainWindow(QMainWindow):
                 self._fit_grid_columns()
                 self._position_empty()
             elif event.type() in (QEvent.DragEnter, QEvent.DragMove):
-                if self._supported_import_files(self._dropped_files(event)):
+                if not paths.READ_ONLY and self._supported_import_files(self._dropped_files(event)):
                     event.acceptProposedAction()
                     self._set_drop_hint(True)
                     return True
@@ -1219,7 +1226,7 @@ class MainWindow(QMainWindow):
             elif event.type() == QEvent.Drop:
                 files = self._dropped_files(event)
                 self._set_drop_hint(False)
-                if self._supported_import_files(files):
+                if not paths.READ_ONLY and self._supported_import_files(files):
                     event.acceptProposedAction()
                     self._import_files(files)
                     return True
@@ -1446,7 +1453,7 @@ class MainWindow(QMainWindow):
                 cells[4].setToolTip(
                     f"{m['subject']}\nدرجة الاستعجال: {m['importance']}")
             for c, it in enumerate(cells):
-                if c == self.NOTE_COL:
+                if c == self.NOTE_COL and not paths.READ_ONLY:
                     it.setFlags(it.flags() | Qt.ItemIsEditable)
                     it.setToolTip("انقر مرتين لتحرير الملاحظة")
                 else:
@@ -1485,6 +1492,9 @@ class MainWindow(QMainWindow):
             self._save_pending_note()
 
     def _save_pending_note(self):
+        if paths.READ_ONLY:
+            self._pending_note = None
+            return
         if not getattr(self, "_pending_note", None):
             return
         mail_id, text = self._pending_note
@@ -1576,6 +1586,8 @@ class MainWindow(QMainWindow):
     # ── الإجراءات ────────────────────────────────────────────────────────────
     def _scan_placeholder(self):
         """يفتح نافذة المسح."""
+        if paths.READ_ONLY:
+            return
         if not PIL_OK:
             QMessageBox.warning(self, "Pillow غير مثبت", "شغّل في الطرفية:\npip install Pillow")
             return
@@ -1664,6 +1676,8 @@ class MainWindow(QMainWindow):
         self.show_toast("تم حفظ التعديلات.")
 
     def _delete_current(self):
+        if paths.READ_ONLY:
+            return
         if self.table.state() == QAbstractItemView.EditingState:
             return
         if not self.current_id:
@@ -1690,6 +1704,8 @@ class MainWindow(QMainWindow):
             "نُقلت إلى سلة المحذوفات. اضغط Ctrl+Z داخل الجدول للتراجع.", 6000)
 
     def _undo_delete(self):
+        if paths.READ_ONLY:
+            return
         while self._deleted_stack:
             mail_id = self._deleted_stack[-1]
             try:
