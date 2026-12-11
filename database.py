@@ -14,7 +14,11 @@ from paths import safe_name
 
 @contextmanager
 def db():
-    c = sqlite3.connect(paths.DB_PATH)
+    if paths.READ_ONLY:
+        uri = "file:" + paths.DB_PATH.replace("\\", "/") + "?mode=ro"
+        c = sqlite3.connect(uri, uri=True)
+    else:
+        c = sqlite3.connect(paths.DB_PATH)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
     try:
@@ -93,6 +97,8 @@ MIGRATIONS = [
 
 
 def init_db():
+    if paths.READ_ONLY:
+        return
     with db() as c:
         c.executescript(SCHEMA)
         for table, col, ddl in MIGRATIONS:
@@ -125,6 +131,8 @@ def get_setting(key, default=""):
 
 
 def set_setting(key, value):
+    if paths.READ_ONLY:
+        return
     with db() as c:
         c.execute("INSERT INTO settings(key,value) VALUES(?,?) "
                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
@@ -133,6 +141,8 @@ def set_setting(key, value):
 def weekly_backup():
     """نسخة أسبوعية للقاعدة، ويُحتفظ بآخر 8 نسخ. يرجع تاريخ آخر نسخة."""
     paths.BACKUP_WARNING = ""
+    if paths.READ_ONLY:
+        return get_setting("last_backup") or ""
     last = get_setting("last_backup")
     need = True
     if last:

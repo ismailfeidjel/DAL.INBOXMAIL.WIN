@@ -17,11 +17,26 @@ from config import D_ROOT, LOCAL_ROOT, SCRIPT_DIR, USE_D_DRIVE
 
 
 ROOT = DB_PATH = BACKUP_DIR = ""        # تُحدَّد عند التشغيل (setup_paths)
+READ_ONLY = False                     # وضع الاطلاع فقط (جهاز ثانٍ)
 BACKUP_WARNING = ""                     # تحذير النسخ الاحتياطي إن تعذر إنشاؤه
 
 
 def choose_root():
-    """يحدد المجلد الرئيسي. إن لم يوجد القرص D يسأل المستخدم."""
+    """يحدد المجلد الرئيسي. إن لم يوجد القرص D يسأل المستخدم.
+
+    إن وُجد viewer.json بجانب البرنامج وفيه مسار مجلد البيانات المشترك،
+    يعمل البرنامج في وضع الاطلاع فقط على ذلك المجلد.
+    """
+    global READ_ONLY
+    viewer = os.path.join(SCRIPT_DIR, "viewer.json")
+    try:
+        with open(viewer, encoding="utf-8") as f:
+            root = json.load(f).get("root", "").strip()
+        if root:
+            READ_ONLY = True
+            return root
+    except Exception:
+        pass
     if not USE_D_DRIVE:
         return LOCAL_ROOT
     if os.path.isdir("D:\\"):
@@ -58,7 +73,8 @@ def setup_paths(root):
     DB_PATH = os.path.join(ROOT, "data.db")
     # النسخ الاحتياطي داخل مجلد البيانات الفعلي، حتى عند اختيار بديل عن D.
     BACKUP_DIR = os.path.join(ROOT, "النسخ الاحتياطي")
-    os.makedirs(ROOT, exist_ok=True)
+    if not READ_ONLY:
+        os.makedirs(ROOT, exist_ok=True)
 
 
 def safe_name(s, limit=100):

@@ -220,14 +220,14 @@ class MainWindow(QMainWindow):
         self.search.setFixedWidth(300)
         self.search.textChanged.connect(self._search_changed)
         h.addWidget(self.search)
-        b_import = QPushButton("استيراد PDF/صور")
+        b_import = self.b_import = QPushButton("استيراد PDF/صور")
         b_import.setIcon(make_nav_icon("folder"))
         b_import.setIconSize(QSize(20, 20))
         b_import.setToolTip(
             "استيراد ملف جاهز، أو اسحبه وأفلته، أو الصقه بـ Ctrl+V")
         b_import.clicked.connect(self._choose_import_files)
         h.addWidget(b_import)
-        b_scan = QPushButton("مسح جديد")
+        b_scan = self.b_scan = QPushButton("مسح جديد")
         b_scan.setIcon(make_nav_icon("scan"))
         b_scan.setIconSize(QSize(20, 20))
         b_scan.setObjectName("primary")
@@ -288,6 +288,12 @@ class MainWindow(QMainWindow):
         nav_button("page:3", "الإحصائيات", "stats", page=True)
         nav_button("page:4", "الإعدادات", "settings", page=True)
         nav_button("page:5", "المحذوفات", "delete", page=True)
+        if paths.READ_ONLY:
+            self.b_import.hide()
+            self.b_scan.hide()
+            for key in ("page:1", "page:2", "page:4", "page:5"):
+                self.nav_buttons[key].hide()
+            self.setWindowTitle(self.windowTitle() + " — اطلاع فقط")
         self._nav_current = "cat:"
         main_col.addWidget(tb)
 
@@ -469,6 +475,9 @@ class MainWindow(QMainWindow):
         self.b_del.setObjectName("iconDanger")
         self.b_del.setToolTip("حذف")
         self.b_del.clicked.connect(self._delete_current)
+        if paths.READ_ONLY:
+            self.b_edit.hide()
+            self.b_del.hide()
         for b in (self.b_open, self.b_edit, self.b_del):
             b.setFixedSize(28, 28)
             title_row.addWidget(b)
@@ -1592,7 +1601,7 @@ class MainWindow(QMainWindow):
 
     def _start_ocr_queue(self):
         # لا OCR خلفي أثناء اختبار الدخان/المحاكاة حتى لا يبقى خيط يعمل عند الخروج.
-        if os.environ.get("ING_DAL_SIMULATE") == "1":
+        if paths.READ_ONLY or os.environ.get("ING_DAL_SIMULATE") == "1":
             return
         worker = getattr(self, "_ocr_worker", None)
         if worker is not None and worker.isRunning():

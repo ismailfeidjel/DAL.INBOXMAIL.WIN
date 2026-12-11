@@ -13,6 +13,7 @@ from PyQt5.QtWidgets import QApplication, QMessageBox
 
 from config import SEED_SAMPLE
 from database import init_db, weekly_backup
+import paths
 from paths import choose_root, setup_paths
 from sample_data import seed_sample
 from ui.icons import make_app_icon
@@ -87,7 +88,7 @@ def main():
 
     setup_paths(choose_root())
     init_db()
-    if SEED_SAMPLE:
+    if SEED_SAMPLE and not paths.READ_ONLY:
         seed_sample()
     last = weekly_backup()
     win = MainWindow(last)
